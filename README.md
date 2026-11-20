@@ -12,6 +12,16 @@ BlenderGIS-IFC is a fork of the original [BlenderGIS](https://github.com/domlysz
 
 ---
 
+## Installation
+
+1. On the [repository page](https://github.com/Lurberg/BlenderGIS-IFC), choose **Code → Download ZIP**. Keep the ZIP intact.
+2. In Blender, open **Edit → Preferences → Add-ons** and choose **Install from Disk** from the menu in the top right.
+3. Select the downloaded ZIP, then enable **BlenderGIS-IFC**. The **GIS** menu appears in the 3D Viewport.
+
+The ZIP must contain the complete repository, including the `core`, `operators`, `clients`, and `icons` directories. Blender 5.3 can load the GitHub-generated folder name; renaming it is not required. If replacing a previous installation, remove the old copy first and restart Blender to avoid loading the wrong version. For IFC integration, enable Bonsai as described below.
+
+---
+
 ## What's New in BlenderGIS-IFC
 
 ### IFC Class Assignment for Shapefile Import
