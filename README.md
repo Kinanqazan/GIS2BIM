@@ -41,10 +41,23 @@ See [`IFC_IMPORT_FEATURE.md`](./IFC_IMPORT_FEATURE.md) for detailed usage instru
 ### Color features by attribute
 Enable **Separate objects**, then **Random color by field** and choose an attribute. Features with the same value share a color; the same value also receives the same color across imported files. With an active Bonsai IFC project and **Create IFC elements** enabled, the importer creates named IFC surface styles and assigns them to the element geometry. Use Material Preview or material colors in Solid view to see them in Blender. The colors are retained when the IFC is saved.
 
-### Batch Shapefile Import
-Import multiple shapefiles in one go via **Shapefile(s) (.shp)** in the GIS2BIM menu. Select one or multiple files in the same dialog. Field-based elevation, extrusion, naming, and coloring use fields shared by all selected files; choose **Separate objects** for naming and coloring. Elevation and extrusion values use scene units; no vertical coordinate transformation is performed.
+### Point markers
+
+Enable **Convert points to 3D markers** to import shapefile points as solid spheres centered on their source coordinates. Set **Marker diameter** in scene units (default 1). The setting applies to point layers in single and batch imports; other geometry is unchanged. Point extrusion is ignored when markers are enabled. Use **Separate objects** to retain individual feature attributes on IFC elements. Large point layers produce larger models. Marker geometry is intended to improve IFC viewer visibility; test the saved IFC in your target viewer.
+
+### Batch Shapefile and GeoJSON Import
+Choose **Shapefile / GeoJSON (.shp, .geojson, .json)** in the GIS2BIM import menu. Select one or more files, including a mix of formats. Field-based elevation, extrusion, naming, and coloring use fields shared by all selected files; choose **Separate objects** for naming and coloring. Extrusion can also be set manually to the same distance for every feature. Elevation and extrusion values use scene units; no vertical coordinate transformation is performed.
+
+GeoJSON supports points, lines and polygons, including their multipart forms. The importer uses WGS 84 longitude and latitude unless the file declares a named EPSG CRS. For IFC georeferencing, select a projected target CRS and confirm any coordinate conversion. Polygons with interior rings and GeometryCollections must be processed in QGIS before importing.
 
 **Vertical gap per feature** optionally raises successive features by an increasing amount, continuing through the selected files in import order. For example, a gap of 0.01 m adds 0 m, 0.01 m, 0.02 m, and so on to their chosen elevations. This can reduce z-fighting between overlapping surfaces, but alters geometry and exported IFC elevations and can accumulate into a large overall height. The default is zero. Empty records can leave a larger step, and differing original elevations or extrusions can still overlap.
+
+### GeoPackage Import
+Choose **GeoPackage (.gpkg)** in the GIS2BIM import menu, select a file, then import all feature layers or choose a single layer. General settings apply to all layers. Open Layer overrides to change only selected settings for individual layers, including their IFC class, name, extrusion, point markers, marker diameter and colors. Separate objects and point markers are selected by default for GeoPackage imports so attributes and point geometry can be included. When separate objects and IFC assignment are enabled, QGIS attribute groups saved in the layer's default style become IFC property sets with the saved group names. When groups exist, their fields go into matching IFC property sets. Ungrouped fields are placed in Pset_GIS_Attributes. The GeoPackage fid is excluded unless enabled. A layer without groups uses Pset_GIS_Attributes for its fields. Raster layers are not listed.
+
+With **Separate objects** enabled, **Apply colors** offers **Random by attribute** or **QGIS layer color**. The QGIS option uses each layer’s saved default single-symbol fill, line or marker color for Blender materials and IFC surface styles. A layer without a supported saved style stops the import with an explanation before any layer is imported. Categorized, graduated, rule-based and data-defined symbol colors are not yet supported.
+
+The importer handles point, line and polygon geometries and multipart equivalents. Polygon interior rings and geometry collections require preprocessing in QGIS, as with the GeoJSON importer. Georeferenced IFC import currently requires 2D source geometry.
 
 ### MapTiler Coordinates API
 Migrated CRS search from epsg.io to the [MapTiler Coordinates API](https://cloud.maptiler.com/). Requires a free API key configured in preferences.
@@ -60,7 +73,7 @@ Migrated CRS search from epsg.io to the [MapTiler Coordinates API](https://cloud
 ## Functionalities Overview
 
 ### GIS Datafile Import
-Import in Blender most common GIS data formats: Shapefile vector, raster image, GeoTIFF DEM, OpenStreetMap XML, and ESRI ASCII Grid.
+Import in Blender most common GIS data formats: Shapefile and GeoJSON vector, raster image, GeoTIFF DEM, OpenStreetMap XML, and ESRI ASCII Grid.
 
 ### Grab Geodata Directly from the Web
 Display dynamic web maps inside Blender's 3D view, request OpenStreetMap data (buildings, roads, etc.), and get true elevation data from the NASA SRTM mission.
@@ -70,7 +83,7 @@ Display dynamic web maps inside Blender's 3D view, request OpenStreetMap data (b
 ### Additional GIS tools
 The menu also offers georeferenced raster, OpenStreetMap, and ASCII grid import,
 as well as web geodata and shapefile export. IFC element creation is currently
-available through the shapefile importer; the other import tools do not directly
+available through the shapefile and GeoJSON importer; the other import tools do not directly
 create IFC elements. The inherited camera, object, mesh, and terrain-analysis
 operators remain in the add-on but are no longer shown in the main menu.
 

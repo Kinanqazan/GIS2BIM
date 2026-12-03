@@ -29,7 +29,12 @@ def main(request):
 	if len(group.transformers) > 1:
 		raise ValueError('Multiple coordinate operations are available; select a verified operation in QGIS')
 	transformer = group.transformers[0]
-	if transformer.accuracy < 0 and not source.equals(target, ignore_axis_order=True):
+	# PROJ can report unknown accuracy for an exact map projection.
+	same_geodetic_crs = (source.geodetic_crs is not None
+		and source.geodetic_crs.equals(target.geodetic_crs, ignore_axis_order=True))
+	projection_only = (same_geodetic_crs and transformer.operations
+		and all(op.type_name == 'Conversion' for op in transformer.operations))
+	if transformer.accuracy < 0 and not (source.equals(target, ignore_axis_order=True) or projection_only):
 		raise ValueError('Transformation accuracy is unknown')
 	result = {'description': transformer.description, 'accuracy_metres': transformer.accuracy,
 		'target_name': target.name}

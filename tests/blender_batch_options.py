@@ -41,7 +41,7 @@ def run():
     scene.setOriginPrj(0, 0, synch=False)
     result = bpy.ops.importgis.shapefile_batch_props_dialog(
         'EXEC_DEFAULT', assignIFC=False, separateObjects=True,
-        vertsElevSource='FIELD', fieldElevName='BASE', verticalGap=0.25,
+        vertsElevSource='FIELD', fieldElevName='BASE', verticalGap=0.25, useVerticalGap=False,
         useFieldExtrude=True, fieldExtrudeName='HEIGHT', extrusionAxis='Z',
         useFieldName=True, fieldObjName='NAME', useRandomColor=True, fieldColorName='NAME')
     assert 'FINISHED' in result, result
@@ -71,6 +71,59 @@ def run():
         obj = bpy.data.objects[name]
         z = [v.co.z + obj.location.z for v in obj.data.vertices]
         assert abs(min(z)-base) < 1e-5 and abs(max(z)-base-height) < 1e-5, (name, z)
+    # Manual extrusion applies the same height across the batch.
+    for obj in list(bpy.data.objects):
+        if obj.name in ('Tree A', 'Tree B'):
+            bpy.data.objects.remove(obj, do_unlink=True)
+    mod._batch_files = paths[:]
+    result = bpy.ops.importgis.shapefile_batch_props_dialog(
+        'EXEC_DEFAULT', assignIFC=False, separateObjects=True,
+        vertsElevSource='MANUAL', manualElevation=3,
+        useFieldExtrude=True, fieldExtrudeName='__MANUAL__', manualExtrusion=2.5,
+        useFieldName=True, fieldObjName='NAME')
+    assert 'FINISHED' in result, result
+    for name in ('Tree A', 'Tree B'):
+        obj = bpy.data.objects[name]
+        z = [v.co.z + obj.location.z for v in obj.data.vertices]
+        assert abs(min(z)-3) < 1e-5 and abs(max(z)-5.5) < 1e-5, (name, z)
+    # The combined mesh path must also retain manually extruded geometry.
+    result = bpy.ops.importgis.shapefile(
+        filepath=paths[0], shpCRS='EPSG:3857', elevSource='NONE',
+        manualExtrusion=1.5, separateObjects=False)
+    assert 'FINISHED' in result, result
+    obj = bpy.context.active_object
+    z = [v.co.z + obj.location.z for v in obj.data.vertices]
+    assert abs(min(z)) < 1e-5 and abs(max(z)-1.5) < 1e-5, z
+    # The simplified menu enables manual extrusion without the legacy checkbox.
+    mod._batch_files = paths[:1]
+    result = bpy.ops.importgis.shapefile_batch_props_dialog(
+        'EXEC_DEFAULT', assignIFC=False, separateObjects=True,
+        vertsElevSource='MANUAL', manualElevation=3,
+        extrusionChoice='__MANUAL__', manualExtrusion=4,
+        useFieldName=True, fieldObjName='NAME')
+    assert result == {'FINISHED'}, result
+    obj = bpy.context.active_object
+    z = [v.co.z + obj.location.z for v in obj.data.vertices]
+    assert abs(min(z)-3) < 1e-5 and abs(max(z)-7) < 1e-5, z
+    # Selecting an attribute in the menu uses that attribute as the height.
+    mod._batch_files = paths[:1]
+    result = bpy.ops.importgis.shapefile_batch_props_dialog(
+        'EXEC_DEFAULT', assignIFC=False, separateObjects=True,
+        vertsElevSource='MANUAL', manualElevation=3,
+        extrusionChoice='HEIGHT', useFieldName=True, fieldObjName='NAME')
+    assert result == {'FINISHED'}, result
+    obj = bpy.context.active_object
+    z = [v.co.z + obj.location.z for v in obj.data.vertices]
+    assert abs(min(z)-3) < 1e-5 and abs(max(z)-7) < 1e-5, z
+    # The single-file dialog exposes the same direct manual choice.
+    result = bpy.ops.importgis.shapefile_props_dialog(
+        'EXEC_DEFAULT', filepath=paths[0], assignIFC=False, separateObjects=True,
+        vertsElevSource='MANUAL', manualElevation=1,
+        extrusionChoice='__MANUAL__', manualExtrusion=2)
+    assert result == {'FINISHED'}, result
+    obj = bpy.context.active_object
+    z = [v.co.z + obj.location.z for v in obj.data.vertices]
+    assert abs(min(z)-1) < 1e-5 and abs(max(z)-3) < 1e-5, z
     print('BATCH_OPTIONS_AND_GEOMETRY_OK')
     for path in paths:
         for ext in ('.shp', '.shx', '.dbf'):

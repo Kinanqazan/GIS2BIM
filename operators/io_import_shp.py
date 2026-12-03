@@ -16,12 +16,14 @@ log = logging.getLogger(__name__)
 
 from ..core.lib.shapefile import Reader as shpReader
 
+from ..core.geopackage import geopackage_reader, is_geopackage, layer_color as geopackage_layer_color, layer_metadata as geopackage_layer_metadata, layers as geopackage_layers, split_layer
+from ..core.geojson import GeoJSONReader, geojson_reader, is_geojson
 from ..geoscene import GeoScene, georefManagerLayout
 from ..prefs import PredefCRS
 from ..core import BBOX
 from ..core import bonsai_pset_display
 from ..core.proj import Reproj
-from ..core.proj.shapefile_crs import CRSInspectionError, inspect_shapefile_set, transform_coordinates
+from ..core.proj.shapefile_crs import CRSInspectionError, inspect_shapefile_crs, inspect_shapefile_set, transform_coordinates
 from ..core.ifc_georeference import (GeoreferenceError, create_map_conversion, existing_map_origin,
 	set_direct_site_placement, validate_new_direct_placement, validate_new_map_conversion)
 from ..core.utils import perf_clock
@@ -78,7 +80,7 @@ def _create_pset_for_element(model, element, properties, pset_name="Pset_GIS_Att
 		return
 	from ifcopenshell.api.pset import add_pset, edit_pset
 
-	pset_name = pset_name.strip() or "Pset_GIS_Attributes"
+	pset_name = pset_name if pset_name.strip() else "Pset_GIS_Attributes"
 	try:
 		pset_props = _prepare_pset_properties(properties)
 		pset = add_pset(model, product=element, name=pset_name)
@@ -145,7 +147,7 @@ def assign_blender_material(obj, color, field, value):
 	return mat
 
 
-def assign_ifc_class_to_object(obj, ifc_class, predefined_type="", user_defined_type="", properties=None, sync_placement=False, pset_name="Pset_GIS_Attributes"):
+def assign_ifc_class_to_object(obj, ifc_class, predefined_type="", user_defined_type="", properties=None, sync_placement=False, pset_name="Pset_GIS_Attributes", property_groups=None, include_geopackage_fid=False):
 	"""Assign IFC class to a Blender object using Bonsai API if available, otherwise use custom properties.
 	If properties dict is provided and Bonsai is active, creates an IFC Pset with the shapefile field values."""
 	properties = properties or {}
@@ -208,7 +210,20 @@ def assign_ifc_class_to_object(obj, ifc_class, predefined_type="", user_defined_
 					bpy.context.view_layer.update()
 					if 'FINISHED' not in bpy.ops.bim.edit_object_placement(obj=linked_obj.name):
 						raise RuntimeError('Bonsai did not write IFC placement for ' + obj_name)
-				_create_pset_for_element(model, new_element, properties, pset_name)
+				if property_groups is not None:
+					grouped = {name for names in property_groups.values() for name in names}
+					ungrouped = {name: value for name, value in properties.items()
+						if name not in grouped and (include_geopackage_fid or name.lower() != 'fid')}
+					for group_name, field_names in property_groups.items():
+						values = {name: properties[name] for name in field_names if name in properties}
+						if group_name == 'Pset_GIS_Attributes':
+							values.update(ungrouped)
+							ungrouped = {}
+						_create_pset_for_element(model, new_element,
+							values, group_name)
+					_create_pset_for_element(model, new_element, ungrouped, 'Pset_GIS_Attributes')
+				else:
+					_create_pset_for_element(model, new_element, properties, pset_name)
 			else:
 				if sync_placement:
 					raise RuntimeError('Bonsai did not create an IFC element for ' + obj_name)
@@ -246,8 +261,30 @@ PKG, SUBPKG = __package__.split('.', maxsplit=1)
 _batch_files = []
 
 
+def _vector_reader(path):
+	if is_geopackage(path):
+		return geopackage_reader(path)
+	return geojson_reader(path) if is_geojson(path) else shpReader(path)
+
+
+def _vector_fields(reader):
+	# PyShp prepends the DBF deletion marker to its field descriptions.
+	return reader.fields if isinstance(reader, GeoJSONReader) else reader.fields[1:]
+
+
+def _shape_types(reader):
+	return reader.shape_types if isinstance(reader, GeoJSONReader) else {reader.shapeType}
+
+
+def _inspect_vector_crs(path):
+	if not is_geojson(path) and not is_geopackage(path):
+		return inspect_shapefile_crs(path)
+	code = geopackage_layer_metadata(path)['source_crs'] if is_geopackage(path) else _vector_reader(path).source_crs
+	return {'crs': {'type': 'NamedCRS', 'name': code}, 'candidates': [(code, 100)]}
+
+
 def _crs_preview(filepaths, inspection=None):
-	groups, errors = inspection if inspection is not None else inspect_shapefile_set(filepaths)
+	groups, errors = inspection if inspection is not None else inspect_shapefile_set(filepaths, _inspect_vector_crs)
 	lines = []
 	for group in groups:
 		name = group['crs'].get('name', 'Unknown CRS')
@@ -279,6 +316,66 @@ _PLACEMENT_MODES = (
 )
 
 
+def _draw_geometry_options(operator, layout, vertical_gap=False, per_layer=False):
+	box = layout.box()
+	box.label(text='Geometry')
+	box.prop(operator, 'vertsElevSource', text='Elevation')
+	if operator.vertsElevSource == 'OBJ':
+		box.prop(operator, 'objElevLst', text='Elevation object')
+	elif operator.vertsElevSource == 'FIELD':
+		box.prop(operator, 'fieldElevName', text='Elevation field')
+	elif operator.vertsElevSource == 'MANUAL':
+		box.prop(operator, 'manualElevation')
+
+	row = box.row(align=False)
+	if not per_layer:
+		points = row.column(align=True)
+		points.prop(operator, 'pointMarkers', text='3D point markers')
+		if operator.pointMarkers:
+			points.prop(operator, 'pointMarkerDiameter', text='Diameter')
+		extrusion = row.column(align=True)
+		extrusion_row = extrusion.row(align=True)
+		extrusion_row.prop(operator, 'extrusionChoice', text='Extrusion')
+		if operator.extrusionChoice != '__NONE__':
+			extrusion_row.prop(operator, 'extrusionAxis', text='Axis')
+		if operator.extrusionChoice != '__NONE__':
+			if operator.extrusionChoice == '__MANUAL__':
+				extrusion.prop(operator, 'manualExtrusion', text='Distance')
+	if vertical_gap:
+		gap = row.column(align=True)
+		gap.prop(operator, 'useVerticalGap', text='Vertical gap')
+		if operator.useVerticalGap:
+			gap.prop(operator, 'verticalGap', text='Gap')
+
+
+def _extrusion_choices(operator, context):
+	if hasattr(operator, 'filepath'):
+		try:
+			fields = _vector_fields(_vector_reader(operator.filepath))
+			choices = [(field[0], field[0], '') for field in fields]
+		except (ValueError, OSError):
+			choices = []
+	else:
+		choices = _batch_field_choices(numeric=True)
+	choices = [('__MANUAL__', 'Manual', 'Enter one extrusion distance')] + choices
+	key = ('extrusion-menu', tuple(item[0] for item in choices))
+	if key not in _batch_field_items:
+		_batch_field_items[key] = [('__NONE__', 'None', 'Do not extrude')] + choices
+	return _batch_field_items[key]
+
+
+def _update_extrusion_choice(operator, context):
+	operator.useFieldExtrude = operator.extrusionChoice != '__NONE__'
+	if operator.useFieldExtrude:
+		operator.fieldExtrudeName = operator.extrusionChoice
+
+
+def _init_extrusion_choice(operator, context):
+	options = {item[0] for item in _extrusion_choices(operator, context)}
+	selected = operator.fieldExtrudeName if operator.useFieldExtrude else '__NONE__'
+	operator.extrusionChoice = selected if selected in options else '__NONE__'
+
+
 def _direct_project_state(scene, model):
 	state = json.loads(scene.get(_DIRECT_PLACEMENT_KEY, '[]'))
 	projects = model.by_type('IfcProject')
@@ -286,7 +383,7 @@ def _direct_project_state(scene, model):
 
 
 def _init_crs_dialog(operator, files, scene):
-	groups, errors = inspect_shapefile_set(files)
+	groups, errors = inspect_shapefile_set(files, _inspect_vector_crs)
 	operator.suggestedCRS = ''
 	operator.projectCRS = ''
 	operator.crsPreview = _crs_preview(files, (groups, errors))
@@ -307,12 +404,21 @@ def _init_crs_dialog(operator, files, scene):
 			operator.projectCRS = operations[0].TargetCRS.Name or ''
 			operator.targetCRS = operator.projectCRS
 			return
-	if groups and not errors and all(len(group['candidates']) == 1
-		and group['crs']['type'] in ('ProjectedCRS', 'CompoundCRS') for group in groups):
+	if groups and not errors and all(len(group['candidates']) == 1 for group in groups):
 		candidates = {group['candidates'][0][0] for group in groups}
 		if len(candidates) == 1:
-			operator.suggestedCRS = candidates.pop()
-			operator.targetCRS = operator.suggestedCRS
+			candidate = candidates.pop()
+			if any(group['crs']['type'] == 'NamedCRS' for group in groups):
+				try:
+					# Verify that a named source is a projected, metre-based IFC target.
+					transform_coordinates(candidate, candidate)
+				except (ValueError, OSError) as exc:
+					log.info('Source CRS cannot be suggested as IFC target: %s', exc)
+					return
+			elif not all(group['crs']['type'] in ('ProjectedCRS', 'CompoundCRS') for group in groups):
+				return
+			operator.suggestedCRS = candidate
+			operator.targetCRS = candidate
 
 
 def _draw_ifc_crs(operator):
@@ -362,6 +468,11 @@ def _selected_ifc_crs(operator):
 def _ifc_crs_plan(operator, files, scene):
 	from ifcopenshell.util.unit import calculate_unit_scale
 	target = _selected_ifc_crs(operator)
+	if not target and not operator.overrideTarget:
+		# Recompute the detected target if the dialog state did not reach execute.
+		# This also checks for an existing IFC CRS before considering the source.
+		_init_crs_dialog(operator, files, scene)
+		target = _selected_ifc_crs(operator)
 	if not re.fullmatch(r'EPSG:[0-9]+', target):
 		raise CRSInspectionError('Enter a projected target EPSG code, for example EPSG:25832')
 	tool = _get_bonsai_tool()
@@ -370,7 +481,7 @@ def _ifc_crs_plan(operator, files, scene):
 		raise GeoreferenceError('Open or create an IFC4 project in Bonsai first')
 	scale = calculate_unit_scale(model)
 	_ifc_project_origin(scene, tool, model, target, scale, operator.placementMode)
-	groups, errors = inspect_shapefile_set(files)
+	groups, errors = inspect_shapefile_set(files, _inspect_vector_crs)
 	if errors or not groups:
 		raise CRSInspectionError(errors[0][1] if errors else 'No shapefile CRS was found')
 	sources = {}
@@ -386,8 +497,8 @@ def _ifc_crs_plan(operator, files, scene):
 		operation = transform_coordinates(source, target)
 		log.info('%s to %s: %s (accuracy %s m)', source, target, operation['description'], operation['accuracy_metres'])
 		for path in group['files']:
-			with shpReader(path) as shp:
-				if shp.shapeType not in (1, 3, 5):
+			with _vector_reader(path) as shp:
+				if not _shape_types(shp) <= {1, 3, 5}:
 					raise CRSInspectionError('Georeferenced import currently supports 2D points, lines and polygons: ' + os.path.basename(path))
 			sources[path] = source
 	return target, sources
@@ -527,7 +638,7 @@ class IMPORTGIS_OT_shapefile_file_dialog(Operator):
 
 	bl_idname = "importgis.shapefile_file_dialog"
 	bl_description = 'Import ESRI shapefile (.shp)'
-	bl_label = "Import SHP"
+	bl_label = "Import Vector Layer"
 	bl_options = {'INTERNAL'}
 
 	# Import dialog properties
@@ -540,7 +651,7 @@ class IMPORTGIS_OT_shapefile_file_dialog(Operator):
 	filename_ext = ".shp"
 
 	filter_glob: StringProperty(
-			default = "*.shp",
+			default = "*.shp;*.geojson;*.json",
 			options = {'HIDDEN'} )
 
 	def invoke(self, context, event):
@@ -566,7 +677,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 
 	bl_idname = "importgis.shapefile_props_dialog"
 	bl_description = 'Import ESRI shapefile (.shp)'
-	bl_label = "Import SHP"
+	bl_label = "Import Vector Layer"
 	bl_options = {"INTERNAL"}
 
 	filepath: StringProperty()
@@ -587,15 +698,22 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 	def listFields(self, context):
 		fieldsItems = []
 		try:
-			shp = shpReader(self.filepath)
+			shp = _vector_reader(self.filepath)
 		except Exception as e:
 			log.warning("Unable to read shapefile fields", exc_info=True)
 			return fieldsItems
-		fields = [field for field in shp.fields if field[0] != 'DeletionFlag'] #ignore default DeletionFlag field
+		fields = _vector_fields(shp)
 		for i, field in enumerate(fields):
 			#put each item in a tuple (key, label, tooltip)
 			fieldsItems.append( (field[0], field[0], '') )
 		return fieldsItems
+
+	def listExtrusionChoices(self, context):
+		fields = IMPORTGIS_OT_shapefile_props_dialog.listFields(self, context)
+		key = ('single-extrusion', self.filepath, tuple(item[0] for item in fields))
+		if key not in _batch_field_items:
+			_batch_field_items[key] = [('__MANUAL__', 'Manual', 'Enter one extrusion distance')] + fields
+		return _batch_field_items[key]
 
 	# Shapefile CRS definition
 	def listPredefCRS(self, context):
@@ -633,6 +751,10 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 			default='GEOM')
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH',
 		description='Set the same base Z for all imported features, before any extrusion')
+	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True,
+		description='Represent each point as a solid sphere; point extrusion is ignored')
+	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
+		description='Diameter of the sphere centered on each source point')
 
 	# Elevation object
 	objElevLst: EnumProperty(
@@ -645,7 +767,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 	useFieldElev: BoolProperty(
 			name="Elevation from field",
 			description="Extract z elevation value from an attribute field",
-			default=False )
+			default=True )
 	'''
 	fieldElevName: EnumProperty(
 		name = "Elev. field",
@@ -654,14 +776,17 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 
 	#Extrusion field
 	useFieldExtrude: BoolProperty(
-			name="Extrusion from field",
-			description="Extract z extrusion value from an attribute field",
+			name="Extrusion",
+			description="Extrude using a manual distance or an attribute field",
 			default=False )
 
 	fieldExtrudeName: EnumProperty(
-		name = "Field",
-		description = "Choose field",
-		items = listFields )
+		name = "Source",
+		description = "Choose a manual distance or a field",
+		items = listExtrusionChoices )
+	extrusionChoice: EnumProperty(name='Extrusion', items=_extrusion_choices,
+		update=_update_extrusion_choice, options={'SKIP_SAVE'})
+	manualExtrusion: FloatProperty(name='Extrusion distance', description='Extrusion distance for all features', unit='LENGTH', min=0, default=0)
 
 	#Extrusion axis
 	extrusionAxis: EnumProperty(
@@ -729,48 +854,37 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 		scn = context.scene
 		layout = self.layout
 
-		#
-		layout.prop(self, 'vertsElevSource')
-		#
-		#layout.prop(self, 'useFieldElev')
-		if self.vertsElevSource == 'FIELD':
-			layout.prop(self, 'fieldElevName')
-		elif self.vertsElevSource == 'OBJ':
-			layout.prop(self, 'objElevLst')
-		elif self.vertsElevSource == 'MANUAL':
-			layout.prop(self, 'manualElevation')
-		#
-		layout.prop(self, 'useFieldExtrude')
-		if self.useFieldExtrude:
-			layout.prop(self, 'fieldExtrudeName')
-			layout.prop(self, 'extrusionAxis')
-		#
-		layout.prop(self, 'separateObjects')
+		_draw_geometry_options(self, layout)
+
+		objects = layout.box()
+		objects.label(text='Objects and appearance')
+		objects.prop(self, 'separateObjects')
 		if self.separateObjects:
-			layout.prop(self, 'useFieldName')
-		else:
-			self.useFieldName = False
-		if self.separateObjects and self.useFieldName:
-			layout.prop(self, 'fieldObjName')
-		#
-		layout.separator()
-		layout.prop(self, 'assignIFC')
-		if self.assignIFC:
-			layout.prop(self, 'ifcClass')
-			layout.prop(self, 'ifcPredefinedType')
-			layout.prop(self, 'ifcUserDefinedType')
-			if self.separateObjects:
-				layout.prop(self, 'psetName')
-		#
-		if self.separateObjects:
-			layout.prop(self, 'useRandomColor')
+			row = objects.row(align=True)
+			row.prop(self, 'useFieldName')
+			if self.useFieldName:
+				row.prop(self, 'fieldObjName', text='')
+			row = objects.row(align=True)
+			row.prop(self, 'useRandomColor')
 			if self.useRandomColor:
-				layout.prop(self, 'fieldColorName')
-		#
+				row.prop(self, 'fieldColorName', text='')
+
+		ifc = layout.box()
+		ifc.prop(self, 'assignIFC')
+		if self.assignIFC:
+			ifc.prop(self, 'ifcClass')
+			ifc.prop(self, 'ifcPredefinedType')
+			ifc.prop(self, 'ifcUserDefinedType')
+			if self.separateObjects:
+				ifc.prop(self, 'psetName')
+
 		geoscn = GeoScene()
 		_draw_crs_preview(layout, self.crsPreview)
-		_draw_ifc_crs(self)
 		if self.assignIFC and self.georefIFC:
+			_draw_ifc_crs(self)
+			return
+		if is_geojson(self.filepath):
+			georefManagerLayout(self, context)
 			return
 		#geoscnPrefs = context.preferences.addons['geoscene'].preferences
 		if geoscn.isPartiallyGeoref:
@@ -794,14 +908,15 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 
 
 	def invoke(self, context, event):
+		_init_extrusion_choice(self, context)
 		_init_crs_dialog(self, [self.filepath], context.scene)
-		return context.window_manager.invoke_props_dialog(self, width=540)
+		return context.window_manager.invoke_props_dialog(self, width=760)
 
 	def execute(self, context):
 
 		#elevField = self.fieldElevName if self.useFieldElev else ""
 		elevField = self.fieldElevName if self.vertsElevSource == 'FIELD' else ""
-		extrudField = self.fieldExtrudeName if self.useFieldExtrude else ""
+		extrudField = self.fieldExtrudeName if self.useFieldExtrude and self.fieldExtrudeName != '__MANUAL__' else ""
 		nameField = self.fieldObjName if self.useFieldName else ""
 		if self.vertsElevSource == 'OBJ':
 			if not self.objElevLst:
@@ -848,6 +963,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 			result = bpy.ops.importgis.shapefile('INVOKE_DEFAULT', filepath=self.filepath, shpCRS=shpCRS,
 				targetCRS=target, placementMode=self.placementMode, elevSource=self.vertsElevSource,
 				manualElevation=self.manualElevation,
+				pointMarkers=self.pointMarkers, pointMarkerDiameter=self.pointMarkerDiameter, manualExtrusion=self.manualExtrusion if self.useFieldExtrude and self.fieldExtrudeName == '__MANUAL__' else 0,
 				fieldElevName=elevField, objElevName=objElevName, fieldExtrudeName=extrudField, fieldObjName=nameField,
 				extrusionAxis=self.extrusionAxis, separateObjects=self.separateObjects,
 				ifcClass=ifcClass, ifcPredefinedType=ifcPredefinedType, ifcUserDefinedType=ifcUserDefinedType, psetName=self.psetName,
@@ -868,7 +984,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 	bl_idname = "importgis.shapefile" # important since its how bpy.ops.import.shapefile is constructed (allows calling operator from python console or another script)
 	#bl_idname rules: must contain one '.' (dot) charactere, no capital letters, no reserved words (like 'import')
 	bl_description = 'Import ESRI shapefile (.shp)'
-	bl_label = "Import SHP"
+	bl_label = "Import Vector Layer"
 	bl_options = {"UNDO"}
 
 	filepath: StringProperty()
@@ -879,6 +995,9 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 	elevSource: StringProperty(name = "Elevation source", description = "Elevation source", default='GEOM')
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH')
+	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=False)
+	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001)
+	manualExtrusion: FloatProperty(name='Extrusion distance', unit='LENGTH', min=0, default=0)
 	verticalGap: FloatProperty(name='Vertical gap', unit='LENGTH', min=0, default=0)
 	featureStart: IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})
 	objElevName: StringProperty(name = "Elevation object name", description = "")
@@ -896,6 +1015,8 @@ class IMPORTGIS_OT_shapefile(Operator):
 	# Random coloring
 	useRandomColor: BoolProperty(name = "Random color by field", description = "Assign random colors based on field values", default=False)
 	fieldColorName: StringProperty(name = "Color field", description = "Field name for random coloring", default="")
+	useQGISColor: BoolProperty(name="Use QGIS layer color", default=False, options={'HIDDEN'})
+	includeGeoPackageFid: BoolProperty(name='Include GeoPackage fid', default=False, options={'HIDDEN'})
 
 	#Extrusion axis
 	extrusionAxis: EnumProperty(
@@ -946,21 +1067,19 @@ class IMPORTGIS_OT_shapefile(Operator):
 		bpy.ops.object.select_all(action='DESELECT')
 
 		#Path
-		shpName = os.path.basename(self.filepath)[:-4]
+		shpName = (split_layer(self.filepath)[1] if is_geopackage(self.filepath) else os.path.splitext(os.path.basename(self.filepath))[0])
 
 		#Get shp reader
-		log.info("Read shapefile...")
+		log.info('Reading vector layer %s', self.filepath)
 		try:
-			shp = shpReader(self.filepath)
+			shp = _vector_reader(self.filepath)
 		except Exception as e:
-			log.error("Unable to read shapefile", exc_info=True)
-			self.report({'ERROR'}, "Unable to read shapefile, check logs")
+			log.error('Unable to read vector layer', exc_info=True)
+			self.report({'ERROR'}, str(e))
 			return {'CANCELLED'}
 
 		#Check shape type
-		shpType = featureType[shp.shapeType]
-		log.info('Feature type : ' + shpType)
-		if shpType not in ['Point','PolyLine','Polygon','PointZ','PolyLineZ','PolygonZ']:
+		if not _shape_types(shp) <= {1, 3, 5, 11, 13, 15}:
 			self.report({'ERROR'}, "Cannot process multipoint, multipointZ, pointM, polylineM, polygonM and multipatch feature type")
 			return {'CANCELLED'}
 
@@ -973,13 +1092,23 @@ class IMPORTGIS_OT_shapefile(Operator):
 			rayCaster = DropToGround(scn, elevObj)
 
 		#Get fields
-		fields = [field for field in shp.fields if field[0] != 'DeletionFlag'] #ignore default DeletionFlag field
+		fields = _vector_fields(shp)
 		fieldsNames = [field[0] for field in fields]
-		log.debug("DBF fields : "+str(fieldsNames))
+		log.debug('Attribute fields: %s', fieldsNames)
 
 		if self.useRandomColor and (not self.separateObjects or not self.fieldColorName):
 			self.report({'ERROR'}, "Random color requires separate objects and a color field")
 			return {'CANCELLED'}
+		qgis_color = None
+		if self.useQGISColor:
+			if not self.separateObjects or not is_geopackage(self.filepath) or self.useRandomColor:
+				self.report({'ERROR'}, 'QGIS colors require separate objects and a GeoPackage layer')
+				return {'CANCELLED'}
+			try:
+				qgis_color = geopackage_layer_color(self.filepath)
+			except (ValueError, OSError) as exc:
+				self.report({'ERROR'}, str(exc))
+				return {'CANCELLED'}
 
 		if self.separateObjects or self.fieldElevName or self.fieldObjName or self.fieldExtrudeName or (self.useRandomColor and self.fieldColorName):
 			self.useDbf = True
@@ -1032,7 +1161,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 				return {'CANCELLED'}
 
 		#Get shp and scene georef infos
-		shpCRS = self.shpCRS
+		shpCRS = shp.source_crs if isinstance(shp, GeoJSONReader) else self.shpCRS
 		geoscn = GeoScene()
 		if geoscn.isBroken:
 			self.report({'ERROR'}, "Scene georef is broken, please fix it beforehand")
@@ -1043,7 +1172,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 		projected_points = None
 		if self.targetCRS:
 			try:
-				if shp.shapeType not in (1, 3, 5):
+				if not _shape_types(shp) <= {1, 3, 5}:
 					raise GeoreferenceError('Georeferenced import currently supports 2D points, lines and polygons')
 				bbox = BBOX(shp.bbox)
 				if shpCRS != self.targetCRS:
@@ -1107,7 +1236,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 		bm = bmesh.new()
 		#Extrusion is exponentially slow with large bmesh
 		#it's fastest to extrude a small bmesh and then join it to a final large bmesh
-		if not self.separateObjects and self.fieldExtrudeName:
+		if not self.separateObjects and (self.fieldExtrudeName or self.manualExtrusion > 0):
 			finalBm = bmesh.new()
 
 		progress = -1
@@ -1124,6 +1253,10 @@ class IMPORTGIS_OT_shapefile(Operator):
 				record = feat.record
 			else:
 				shape = feat
+
+			if not shape.points:
+				continue
+			shpType = featureType[shape.shapeType]
 
 			#Progress infos
 			pourcent = round(((i+1)*100)/nbFeats)
@@ -1163,6 +1296,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 				pts = rprj.pts(pts)
 
 			#Get extrusion offset
+			offset = self.manualExtrusion
 			if self.fieldExtrudeName:
 				try:
 					offset = float(record[extrudeFieldIdx])
@@ -1217,23 +1351,26 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 				# POINTS
 				if (shpType == 'PointZ' or shpType == 'Point'):
-					vert = [bm.verts.new(pt) for pt in geom]
-					#Extrusion
-					if self.fieldExtrudeName and offset > 0:
-						vect = (0, 0, offset) #along Z
-						result = bmesh.ops.extrude_vert_indiv(bm, verts=vert)
-						verts = result['verts']
-						bmesh.ops.translate(bm, verts=verts, vec=vect)
+					if self.pointMarkers:
+						for pt in geom:
+							marker = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8,
+								radius=self.pointMarkerDiameter / 2)
+							bmesh.ops.translate(bm, verts=marker['verts'], vec=pt)
+					else:
+						vert = [bm.verts.new(pt) for pt in geom]
+						if offset > 0:
+							result = bmesh.ops.extrude_vert_indiv(bm, verts=vert)
+							bmesh.ops.translate(bm, verts=result['verts'], vec=(0, 0, offset))
 
 				# LINES
 				if (shpType == 'PolyLine' or shpType == 'PolyLineZ'):
 					verts = [bm.verts.new(pt) for pt in geom]
 					edges = []
-					for i in range(len(geom)-1):
-						edge = bm.edges.new( [verts[i], verts[i+1] ])
+					for edge_index in range(len(geom)-1):
+						edge = bm.edges.new( [verts[edge_index], verts[edge_index+1] ])
 						edges.append(edge)
 					#Extrusion
-					if self.fieldExtrudeName and offset > 0:
+					if offset > 0:
 						vect = (0, 0, offset) # along Z
 						result = bmesh.ops.extrude_edge_only(bm, edges=edges)
 						verts = [elem for elem in result['geom'] if isinstance(elem, bmesh.types.BMVert)]
@@ -1253,7 +1390,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 						if face.normal.z < 0: #this is a polygon hole, bmesh cannot handle polygon hole
 							pass #TODO
 						#Extrusion
-						if self.fieldExtrudeName and offset > 0:
+						if offset > 0:
 							#build translate vector
 							if self.extrusionAxis == 'NORMAL':
 								normal = face.normal
@@ -1320,24 +1457,32 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 				# Assign IFC properties if enabled
 				if self.ifcClass:
-					if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, properties=shapefile_props, sync_placement=bool(self.targetCRS), pset_name=self.psetName):
+					group_options = {'property_groups': shp.groups,
+						'include_geopackage_fid': self.includeGeoPackageFid} if is_geopackage(self.filepath) else {}
+					if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, properties=shapefile_props, sync_placement=bool(self.targetCRS), pset_name=self.psetName, **group_options):
 						ifc_failures += 1
 						break
 
 				# Reuse a single material and IFC style for each distinct field value.
-				if self.useRandomColor and colorFieldIdx is not None:
+				if qgis_color is not None or (self.useRandomColor and colorFieldIdx is not None):
 					try:
-						field_value = record[colorFieldIdx]
-						if isinstance(field_value, bytes):
-							field_value = field_value.decode('utf-8', errors='replace').strip()
-						elif field_value is None:
-							field_value = ""
+						if qgis_color is not None:
+							field_value = shpName
+							field_name = 'QGIS layer'
+							color = qgis_color
 						else:
-							field_value = str(field_value)
-						color = _get_color_for_field_value(field_value, colorMap)
+							field_value = record[colorFieldIdx]
+							if isinstance(field_value, bytes):
+								field_value = field_value.decode('utf-8', errors='replace').strip()
+							elif field_value is None:
+								field_value = ""
+							else:
+								field_value = str(field_value)
+							field_name = self.fieldColorName
+							color = _get_color_for_field_value(field_value, colorMap)
 						material = colorMaterials.get(field_value)
 						if material is None:
-							material = assign_blender_material(obj, color, self.fieldColorName, field_value)
+							material = assign_blender_material(obj, color, field_name, field_value)
 							colorMaterials[field_value] = material
 						elif obj.data.materials:
 							obj.data.materials[0] = material
@@ -1354,7 +1499,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 						ifc_failures += 1
 						break
 
-			elif self.fieldExtrudeName:
+			elif self.fieldExtrudeName or self.manualExtrusion > 0:
 				#Join to final bmesh (use from_mesh method hack)
 				buff = bpy.data.meshes.new(".temp")
 				bm.to_mesh(buff)
@@ -1367,7 +1512,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 			mesh = bpy.data.meshes.new(shpName)
 
-			if self.fieldExtrudeName:
+			if self.fieldExtrudeName or self.manualExtrusion > 0:
 				bm.free()
 				bm = finalBm
 
@@ -1410,8 +1555,8 @@ class IMPORTGIS_OT_shapefile_batch_file_dialog(Operator):
 	"""Select multiple shp files and start batch import"""
 
 	bl_idname = "importgis.shapefile_batch_file_dialog"
-	bl_description = 'Batch import ESRI shapefiles (.shp)'
-	bl_label = "Batch Import SHP"
+	bl_description = 'Import shapefile and GeoJSON layers'
+	bl_label = "Import Vector Layers"
 	bl_options = {'INTERNAL'}
 
 	directory: StringProperty(
@@ -1424,7 +1569,7 @@ class IMPORTGIS_OT_shapefile_batch_file_dialog(Operator):
 		options={'HIDDEN'})
 
 	filter_glob: StringProperty(
-			default = "*.shp",
+			default = "*.shp;*.geojson;*.json",
 			options = {'HIDDEN'} )
 
 	def invoke(self, context, event):
@@ -1433,17 +1578,17 @@ class IMPORTGIS_OT_shapefile_batch_file_dialog(Operator):
 
 	def draw(self, context):
 		layout = self.layout
-		layout.label(text="Select multiple .shp files")
+		layout.label(text="Select shapefiles or GeoJSON files")
 		layout.label(text="Options will be available after selection")
 
 	def execute(self, context):
 		global _batch_files
 		_batch_files = []
 		for file_entry in self.files:
-			if file_entry.name.lower().endswith('.shp'):
+			if file_entry.name.lower().endswith(('.shp', '.geojson', '.json')):
 				_batch_files.append(os.path.join(self.directory, file_entry.name))
 		if not _batch_files:
-			self.report({'ERROR'}, "No .shp files selected")
+			self.report({'ERROR'}, "Select a shapefile or GeoJSON file")
 			return {'CANCELLED'}
 		bpy.ops.importgis.shapefile_batch_props_dialog('INVOKE_DEFAULT')
 		return{'FINISHED'}
@@ -1453,9 +1598,13 @@ def _batch_common_fields(filepaths, numeric=False):
 	"""Fields shared by all files; numeric choices must be numeric in every file."""
 	common = None
 	for path in filepaths:
-		with shpReader(path) as shp:
-			fields = {field[0] for field in shp.fields if field[0] != 'DeletionFlag'
-				and (not numeric or field[1] in ('N', 'F', 'L'))}
+		if is_geopackage(path):
+			field_definitions = geopackage_layer_metadata(path)['fields']
+		else:
+			with _vector_reader(path) as shp:
+				field_definitions = _vector_fields(shp)
+		fields = {field[0] for field in field_definitions
+			if not numeric or field[1] in ('N', 'F', 'L')}
 		common = fields if common is None else common & fields
 	return sorted(common or ())
 
@@ -1476,12 +1625,100 @@ def _batch_field_choices(numeric=False):
 	return _batch_field_items[key]
 
 
+def _layer_field_choices(item, numeric=False, include_default=False):
+	try:
+		fields = _batch_common_fields([item.filepath], numeric=numeric)
+	except Exception as exc:
+		log.warning('Unable to read layer fields: %s', exc)
+		fields = []
+	key = ('layer-fields', item.filepath, numeric, include_default, tuple(fields))
+	if key not in _batch_field_items:
+		items = [('__DEFAULT__', 'Layer name', 'Use the layer name')] if include_default else []
+		_batch_field_items[key] = items + [(name, name, '') for name in fields]
+	return _batch_field_items[key]
+
+
+def _layer_numeric_fields(item, context):
+	return _layer_field_choices(item, numeric=True)
+
+
+def _layer_color_fields(item, context):
+	return _layer_field_choices(item)
+
+
+def _layer_name_fields(item, context):
+	return _layer_field_choices(item, include_default=True)
+
+
+class IMPORTGIS_PG_layer_settings(bpy.types.PropertyGroup):
+	filepath: StringProperty(options={'HIDDEN'})
+	enabled: BoolProperty(name='Import', default=True)
+	showOverrides: BoolProperty(name='Layer overrides', default=False, options={'SKIP_SAVE'})
+	overrideIfc: BoolProperty(name='IFC class', default=False)
+	overrideName: BoolProperty(name='Object name', default=False)
+	overrideExtrusion: BoolProperty(name='Extrusion', default=False)
+	overrideMarkers: BoolProperty(name='Point markers', default=False)
+	overrideMarkerDiameter: BoolProperty(name='Marker diameter', default=False)
+	overrideColor: BoolProperty(name='Colors', default=False)
+	ifcClass: StringProperty(name='IFC class', default='IfcBuildingElementProxy')
+	ifcPredefinedType: StringProperty(name='Predefined type', default='')
+	ifcUserDefinedType: StringProperty(name='User-defined type', default='')
+	nameField: EnumProperty(name='Object name', items=_layer_name_fields)
+	extrusionMode: EnumProperty(name='Extrusion', items=(
+		('NONE', 'None', ''), ('MANUAL', 'Manual', ''), ('FIELD', 'Attribute', '')))
+	extrusionField: EnumProperty(name='Extrusion field', items=_layer_numeric_fields)
+	manualExtrusion: FloatProperty(name='Distance', unit='LENGTH', min=0, default=0)
+	extrusionAxis: EnumProperty(name='Axis', items=(('Z', 'Z axis', ''), ('NORMAL', 'Normal', '')), default='Z')
+	pointMarkers: BoolProperty(name='3D point markers', default=False)
+	pointMarkerDiameter: FloatProperty(name='Diameter', unit='LENGTH', default=1.0, min=0.000001)
+	colorMode: EnumProperty(name='Colors', items=(('NONE', 'None', ''),
+		('RANDOM', 'Random by attribute', ''), ('QGIS', 'QGIS layer color', '')))
+	colorField: EnumProperty(name='Color field', items=_layer_color_fields)
+
+
+def _effective_layer_options(operator, item, qgis_colors):
+	options = {
+		'pointMarkers': operator.pointMarkers,
+		'pointMarkerDiameter': operator.pointMarkerDiameter,
+		'manualExtrusion': operator.manualExtrusion if operator.useFieldExtrude and operator.fieldExtrudeName == '__MANUAL__' else 0,
+		'fieldExtrudeName': operator.fieldExtrudeName if operator.useFieldExtrude and operator.fieldExtrudeName != '__MANUAL__' else '',
+		'fieldObjName': operator.fieldObjName if operator.separateObjects and operator.useFieldName else '',
+		'extrusionAxis': operator.extrusionAxis,
+		'ifcClass': operator.ifcClass if operator.assignIFC else '',
+		'ifcPredefinedType': operator.ifcPredefinedType if operator.assignIFC else '',
+		'ifcUserDefinedType': operator.ifcUserDefinedType if operator.assignIFC else '',
+		'useRandomColor': operator.separateObjects and operator.useRandomColor and not qgis_colors,
+		'useQGISColor': qgis_colors,
+		'fieldColorName': operator.fieldColorName if operator.separateObjects and operator.useRandomColor and not qgis_colors else '',
+	}
+	if not item:
+		return options
+	if item.overrideMarkers:
+		options['pointMarkers'] = item.pointMarkers
+	if item.overrideMarkerDiameter:
+		options['pointMarkerDiameter'] = item.pointMarkerDiameter
+	if item.overrideExtrusion:
+		options.update(manualExtrusion=item.manualExtrusion if item.extrusionMode == 'MANUAL' else 0,
+			fieldExtrudeName=item.extrusionField if item.extrusionMode == 'FIELD' else '',
+			extrusionAxis=item.extrusionAxis)
+	if item.overrideName:
+		options['fieldObjName'] = item.nameField if item.nameField != '__DEFAULT__' else ''
+	if item.overrideIfc:
+		options.update(ifcClass=item.ifcClass if operator.assignIFC else '',
+			ifcPredefinedType=item.ifcPredefinedType if operator.assignIFC else '',
+			ifcUserDefinedType=item.ifcUserDefinedType if operator.assignIFC else '')
+	if item.overrideColor:
+		options.update(useRandomColor=item.colorMode == 'RANDOM', useQGISColor=item.colorMode == 'QGIS',
+			fieldColorName=item.colorField if item.colorMode == 'RANDOM' else '')
+	return options
+
+
 class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 	"""Batch shapefile importer properties dialog"""
 
 	bl_idname = "importgis.shapefile_batch_props_dialog"
-	bl_description = 'Batch import ESRI shapefiles (.shp)'
-	bl_label = "Batch Import SHP"
+	bl_description = 'Import shapefile and GeoJSON layers'
+	bl_label = "Import Vector Layers"
 	bl_options = {"INTERNAL"}
 	crsPreview: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 	crsMatches: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -1492,6 +1729,9 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 	overrideTarget: BoolProperty(name='Choose a different target CRS', options={'SKIP_SAVE'})
 	targetCRS: StringProperty(name='IFC target CRS', options={'SKIP_SAVE'})
 	confirmCRS: BoolProperty(name='I verified the source CRS in QGIS', options={'SKIP_SAVE'})
+	perLayerSettings: BoolProperty(name='Layer overrides', default=False, options={'SKIP_SAVE'})
+	layerSettings: bpy.props.CollectionProperty(type=IMPORTGIS_PG_layer_settings, options={'SKIP_SAVE'})
+	includeGeoPackageFid: BoolProperty(name='Include GeoPackage fid in IFC', default=False)
 
 	#special function to auto redraw an operator popup called through invoke_props_dialog
 	def check(self, context):
@@ -1502,6 +1742,13 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 
 	def listNumericFields(self, context):
 		return _batch_field_choices(numeric=True)
+
+	def listExtrusionChoices(self, context):
+		fields = _batch_field_choices(numeric=True)
+		key = ('batch-extrusion', tuple(_batch_files), tuple(item[0] for item in fields))
+		if key not in _batch_field_items:
+			_batch_field_items[key] = [('__MANUAL__', 'Manual', 'Enter one extrusion distance')] + fields
+		return _batch_field_items[key]
 
 	def listPredefCRS(self, context):
 		return PredefCRS.getEnumItems()
@@ -1536,7 +1783,11 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			default='GEOM')
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH',
 		description='Set the same base Z for all imported features, before any extrusion')
-	useVerticalGap: BoolProperty(name='Vertical gap per feature', default=False,
+	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True,
+		description='Represent each point as a solid sphere; point extrusion is ignored')
+	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
+		description='Diameter of the sphere centered on each source point')
+	useVerticalGap: BoolProperty(name='Vertical gap per feature', default=True,
 		description='Stack successive features at increasing elevations')
 	verticalGap: FloatProperty(name='Gap', unit='LENGTH', min=0, default=0,
 		description='Raise each successive feature by this additional amount; changes exported geometry elevations')
@@ -1547,13 +1798,20 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		items=listObjects )
 
 	fieldElevName: EnumProperty(name="Elevation field", description="Numeric field shared by all selected files", items=listNumericFields)
-	useFieldExtrude: BoolProperty(name="Extrusion from field", description="Extrude using a numeric field shared by all selected files", default=False)
-	fieldExtrudeName: EnumProperty(name="Extrusion field", description="Numeric field shared by all selected files", items=listNumericFields)
+	manualExtrusion: FloatProperty(name='Extrusion distance', description='Extrusion distance for all features', unit='LENGTH', min=0, default=0)
+	useFieldExtrude: BoolProperty(name="Extrusion", description="Extrude using a manual distance or a numeric field shared by all selected files", default=True)
+	fieldExtrudeName: EnumProperty(name="Source", description="Choose a manual distance or a numeric field", items=listExtrusionChoices)
+	extrusionChoice: EnumProperty(name='Extrusion', items=_extrusion_choices,
+		update=_update_extrusion_choice, options={'SKIP_SAVE'})
 	extrusionAxis: EnumProperty(name="Extrude along", items=[('Z', 'Z axis', 'Extrude along Z axis'), ('NORMAL', 'Normal', 'Extrude along face normal')], default='Z')
 	useFieldName: BoolProperty(name="Object name from field", description="Use a field shared by all selected files", default=False)
 	fieldObjName: EnumProperty(name="Name field", description="Field shared by all selected files", items=listFields)
 	useRandomColor: BoolProperty(name="Random color by field", description="Assign random colors based on field values", default=False)
 	fieldColorName: EnumProperty(name="Color field", description="Field shared by all selected files", items=listFields)
+	colorSource: EnumProperty(name='Color source', items=(
+		('RANDOM', 'Random by attribute', 'Assign colors according to attribute values'),
+		('QGIS', 'QGIS layer color', 'Use each layer’s saved QGIS symbol color'),
+	), default='RANDOM')
 
 	separateObjects: BoolProperty(
 			name="Separate objects",
@@ -1589,50 +1847,90 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		scn = context.scene
 		layout = self.layout
 
-		layout.prop(self, 'vertsElevSource')
-		if self.vertsElevSource == 'OBJ':
-			layout.prop(self, 'objElevLst')
-		elif self.vertsElevSource == 'FIELD':
-			layout.prop(self, 'fieldElevName')
-		elif self.vertsElevSource == 'MANUAL':
-			layout.prop(self, 'manualElevation')
-		row = layout.row()
-		extrude_column = row.column()
-		gap_column = row.column()
-		extrude_column.prop(self, 'useFieldExtrude')
-		if self.useFieldExtrude:
-			extrude_column.prop(self, 'fieldExtrudeName')
-			extrude_column.prop(self, 'extrusionAxis')
-		gap_column.prop(self, 'useVerticalGap')
-		if self.useVerticalGap:
-			gap_column.prop(self, 'verticalGap')
-			layout.label(text='Successive features stack; IFC elevations change.', icon='INFO')
-		layout.prop(self, 'separateObjects')
-		if self.separateObjects:
-			layout.prop(self, 'useFieldName')
-			if self.useFieldName:
-				layout.prop(self, 'fieldObjName')
-		if self.separateObjects:
-			layout.prop(self, 'useRandomColor')
-			if self.useRandomColor:
-				layout.prop(self, 'fieldColorName')
-		if len(_batch_files) > 1:
-			layout.label(text='Field choices are shared by all selected files.', icon='INFO')
-		layout.label(text='Elevation and extrusion use scene units; no vertical CRS conversion.', icon='INFO')
+		geopackage = bool(_batch_files) and all(is_geopackage(path) for path in _batch_files)
+		_draw_geometry_options(self, layout, vertical_gap=True)
 
-		layout.separator()
-		layout.prop(self, 'assignIFC')
+		objects = layout.box()
+		objects.label(text='Objects and appearance')
+		objects.prop(self, 'separateObjects')
+		if self.separateObjects:
+			row = objects.row(align=True)
+			row.prop(self, 'useFieldName')
+			if self.useFieldName:
+				row.prop(self, 'fieldObjName', text='')
+			row = objects.row(align=True)
+			row.prop(self, 'useRandomColor', text='Apply colors' if geopackage else 'Random color by field')
+			if self.useRandomColor:
+				if geopackage:
+					row.prop(self, 'colorSource', text='')
+				if not geopackage or self.colorSource == 'RANDOM':
+					row.prop(self, 'fieldColorName', text='')
+
+		ifc = layout.box()
+		ifc.prop(self, 'assignIFC')
 		if self.assignIFC:
-			layout.prop(self, 'ifcClass')
-			layout.prop(self, 'ifcPredefinedType')
-			layout.prop(self, 'ifcUserDefinedType')
-			if self.separateObjects:
-				layout.prop(self, 'psetName')
+			ifc.prop(self, 'ifcClass')
+			ifc.prop(self, 'ifcPredefinedType')
+			ifc.prop(self, 'ifcUserDefinedType')
+			if geopackage and self.separateObjects:
+				ifc.prop(self, 'includeGeoPackageFid')
+			if self.separateObjects and not geopackage:
+				ifc.prop(self, 'psetName')
+
+		if geopackage:
+			layers = layout.box()
+			layers.prop(self, 'perLayerSettings', text='Layer overrides',
+				icon='TRIA_DOWN' if self.perLayerSettings else 'TRIA_RIGHT', emboss=False)
+			if self.perLayerSettings:
+				for item in self.layerSettings:
+					row = layers.row(align=True)
+					row.prop(item, 'enabled', text='')
+					row.prop(item, 'showOverrides', text=split_layer(item.filepath)[1],
+						icon='TRIA_DOWN' if item.showOverrides else 'TRIA_RIGHT', emboss=False)
+					if not item.enabled or not item.showOverrides:
+						continue
+					box = layers.box()
+					if self.assignIFC:
+						box.prop(item, 'overrideIfc')
+						if item.overrideIfc:
+							box.prop(item, 'ifcClass')
+							box.prop(item, 'ifcPredefinedType')
+							box.prop(item, 'ifcUserDefinedType')
+					if self.separateObjects:
+						box.prop(item, 'overrideName')
+						if item.overrideName:
+							box.prop(item, 'nameField')
+					box.prop(item, 'overrideExtrusion')
+					if item.overrideExtrusion:
+						row = box.row(align=True)
+						row.prop(item, 'extrusionMode')
+						if item.extrusionMode == 'MANUAL':
+							row.prop(item, 'manualExtrusion')
+						elif item.extrusionMode == 'FIELD':
+							row.prop(item, 'extrusionField', text='')
+						if item.extrusionMode != 'NONE':
+							row.prop(item, 'extrusionAxis')
+					box.prop(item, 'overrideMarkers')
+					if item.overrideMarkers:
+						box.prop(item, 'pointMarkers')
+					box.prop(item, 'overrideMarkerDiameter')
+					if item.overrideMarkerDiameter:
+						box.prop(item, 'pointMarkerDiameter')
+					if self.separateObjects:
+						box.prop(item, 'overrideColor')
+						if item.overrideColor:
+							row = box.row(align=True)
+							row.prop(item, 'colorMode')
+							if item.colorMode == 'RANDOM':
+								row.prop(item, 'colorField', text='')
 
 		geoscn = GeoScene()
 		_draw_crs_preview(layout, self.crsPreview)
-		_draw_ifc_crs(self)
 		if self.assignIFC and self.georefIFC:
+			_draw_ifc_crs(self)
+			return
+		if _batch_files and all(is_geojson(path) or is_geopackage(path) for path in _batch_files):
+			georefManagerLayout(self, context)
 			return
 		if geoscn.isPartiallyGeoref:
 			layout.prop(self, 'reprojection')
@@ -1651,26 +1949,77 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		row.operator("bgis.add_predef_crs", text='', icon='ADD')
 
 	def invoke(self, context, event):
+		if _batch_files and all(is_geopackage(path) for path in _batch_files):
+			# Preserve individual feature attributes and make point layers visible.
+			self.separateObjects = True
+			self.layerSettings.clear()
+			self.perLayerSettings = False
+			try:
+				for path in _batch_files:
+					item = self.layerSettings.add()
+					item.filepath = path
+					item.ifcClass = self.ifcClass
+					item.ifcPredefinedType = self.ifcPredefinedType
+					item.ifcUserDefinedType = self.ifcUserDefinedType
+					item.pointMarkers = self.pointMarkers
+					item.pointMarkerDiameter = self.pointMarkerDiameter
+				self.pointMarkers = any(geopackage_layer_metadata(path)['geometry_type'] in ('POINT', 'MULTIPOINT')
+					or (geopackage_layer_metadata(path)['geometry_type'] == 'GEOMETRY'
+						and bool(_shape_types(_vector_reader(path)) & {1, 11})) for path in _batch_files)
+			except Exception as exc:
+				self.layerSettings.clear()
+				self.report({'ERROR'}, 'Cannot inspect GeoPackage layers: %s' % exc)
+				return {'CANCELLED'}
+		_init_extrusion_choice(self, context)
 		_init_crs_dialog(self, _batch_files, context.scene)
-		return context.window_manager.invoke_props_dialog(self, width=540)
+		return context.window_manager.invoke_props_dialog(self, width=760)
 
 	def execute(self, context):
 		global _batch_files
-
+		per_layer = self.perLayerSettings and bool(self.layerSettings)
+		layer_configs = {item.filepath: item for item in self.layerSettings if item.enabled} if per_layer else {}
+		selected_files = [path for path in _batch_files if path in layer_configs] if per_layer else list(_batch_files)
+		if not selected_files:
+			self.report({'ERROR'}, 'Select at least one layer to import')
+			return {'CANCELLED'}
+		qgis_colors = (self.separateObjects and self.useRandomColor and self.colorSource == 'QGIS'
+			and all(is_geopackage(path) for path in selected_files))
+		layer_options_by_path = {}
 		try:
-			common = set(_batch_common_fields(_batch_files))
-			numeric = set(_batch_common_fields(_batch_files, numeric=True))
-			for enabled, value, choices, label in (
-				(self.vertsElevSource == 'FIELD', self.fieldElevName, numeric, 'elevation'),
-				(self.useFieldExtrude, self.fieldExtrudeName, numeric, 'extrusion'),
-				(self.separateObjects and self.useFieldName, self.fieldObjName, common, 'name'),
-				(self.separateObjects and self.useRandomColor, self.fieldColorName, common, 'color'),
-			):
-				if enabled and value not in choices:
-					self.report({'ERROR'}, 'Choose a valid %s field shared by every selected shapefile' % label)
-					return {'CANCELLED'}
-		except Exception as exc:
-			self.report({'ERROR'}, 'Cannot inspect shapefile fields: %s' % exc)
+			for path in selected_files:
+				item = layer_configs.get(path)
+				options = _effective_layer_options(self, item, qgis_colors)
+				layer_options_by_path[path] = options
+				if len(selected_files) > 1 and not (self.assignIFC and self.georefIFC):
+					_vector_reader(path)
+				fields = geopackage_layer_metadata(path)['fields'] if is_geopackage(path) else _vector_fields(_vector_reader(path))
+				names = {field[0] for field in fields}
+				numeric = {field[0] for field in fields if field[1] in ('N', 'F', 'L')}
+				layer_name = split_layer(path)[-1] if is_geopackage(path) else os.path.basename(path)
+				if self.vertsElevSource == 'FIELD' and self.fieldElevName not in numeric:
+					raise ValueError('Choose a numeric elevation field for ' + layer_name)
+				if options['fieldExtrudeName'] and options['fieldExtrudeName'] not in numeric:
+					raise ValueError('Choose a numeric extrusion field for ' + layer_name)
+				if (not item or not item.overrideExtrusion) and self.useFieldExtrude and self.fieldExtrudeName != '__MANUAL__' and not options['fieldExtrudeName']:
+					raise ValueError('Choose an extrusion field for ' + layer_name)
+				if item and item.overrideExtrusion and item.extrusionMode == 'FIELD' and not options['fieldExtrudeName']:
+					raise ValueError('Choose an extrusion field for ' + layer_name)
+				if options['fieldObjName'] and options['fieldObjName'] not in names:
+					raise ValueError('Choose a valid object name field for ' + layer_name)
+				if item and item.overrideName and not item.nameField:
+					raise ValueError('Choose an object name field for ' + layer_name)
+				if (not item or not item.overrideName) and self.separateObjects and self.useFieldName and not options['fieldObjName']:
+					raise ValueError('Choose an object name field for ' + layer_name)
+				if item and item.overrideName and not self.separateObjects:
+					raise ValueError('Object name overrides require separate objects')
+				if options['useRandomColor'] and (not self.separateObjects or options['fieldColorName'] not in names):
+					raise ValueError('Choose a color field and separate objects for ' + layer_name)
+				if options['useQGISColor']:
+					if not self.separateObjects:
+						raise ValueError('QGIS colors require separate objects')
+					geopackage_layer_color(path)
+		except (ValueError, OSError) as exc:
+			self.report({'ERROR'}, str(exc))
 			return {'CANCELLED'}
 
 		if self.vertsElevSource == 'OBJ':
@@ -1698,23 +2047,20 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		sources = {}
 		if self.assignIFC and self.georefIFC:
 			try:
-				target, sources = _ifc_crs_plan(self, _batch_files, context.scene)
+				target, sources = _ifc_crs_plan(self, selected_files, context.scene)
 			except (ValueError, OSError) as exc:
 				self.report({'ERROR'}, str(exc))
 				return {'CANCELLED'}
-
-		ifcClass = self.ifcClass if self.assignIFC else ""
-		ifcPredefinedType = self.ifcPredefinedType if self.assignIFC else ""
-		ifcUserDefinedType = self.ifcUserDefinedType if self.assignIFC else ""
 
 		errors = []
 		imported = 0
 		feature_start = 0
 		vertical_gap = self.verticalGap if self.useVerticalGap else 0
-		for filepath in _batch_files:
+		for filepath in selected_files:
 			try:
+				layer_options = layer_options_by_path[filepath]
 				if vertical_gap:
-					with shpReader(filepath) as reader:
+					with _vector_reader(filepath) as reader:
 						feature_count = reader.numRecords
 				result = bpy.ops.importgis.shapefile(
 					filepath=filepath,
@@ -1727,16 +2073,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					featureStart=feature_start,
 					fieldElevName=self.fieldElevName if self.vertsElevSource == 'FIELD' else '',
 					objElevName=objElevName,
-					fieldExtrudeName=self.fieldExtrudeName if self.useFieldExtrude else '',
-					fieldObjName=self.fieldObjName if self.separateObjects and self.useFieldName else '',
-					extrusionAxis=self.extrusionAxis,
 					separateObjects=self.separateObjects,
-					ifcClass=ifcClass,
-					ifcPredefinedType=ifcPredefinedType,
-					ifcUserDefinedType=ifcUserDefinedType,
-					psetName=self.psetName,
-					useRandomColor=self.separateObjects and self.useRandomColor,
-					fieldColorName=self.fieldColorName if self.separateObjects and self.useRandomColor else '')
+					psetName='Pset_GIS_Attributes' if is_geopackage(filepath) else self.psetName,
+					includeGeoPackageFid=self.includeGeoPackageFid if is_geopackage(filepath) else False,
+					**layer_options)
 				if 'FINISHED' in result:
 					imported += 1
 					if vertical_gap:
@@ -1755,12 +2095,92 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			self.report({'ERROR'}, "Imported %i file(s); stopped on %s. Check logs and undo if IFC changed" % (imported, ', '.join(errors)))
 			return {'CANCELLED'}
 		else:
-			self.report({'INFO'}, "Successfully imported %i shapefile(s)" % imported)
+			self.report({'INFO'}, "Successfully imported %i layer(s)" % imported)
 
 		return{'FINISHED'}
 
 
+_gpkg_layer_items = {}
+
+
+def _show_geopackage_import_options():
+	return bpy.ops.importgis.shapefile_batch_props_dialog('INVOKE_DEFAULT')
+
+
+class IMPORTGIS_OT_geopackage_select(Operator):
+	"""Select a GeoPackage and its feature layers."""
+	bl_idname = "importgis.geopackage_select"
+	bl_label = "Import GeoPackage"
+	bl_options = {'INTERNAL'}
+
+	filepath: StringProperty(subtype='FILE_PATH')
+	filter_glob: StringProperty(default="*.gpkg", options={'HIDDEN'})
+
+	def invoke(self, context, event):
+		context.window_manager.fileselect_add(self)
+		return {'RUNNING_MODAL'}
+
+	def execute(self, context):
+		try:
+			found = geopackage_layers(self.filepath)
+			if not found:
+				raise ValueError('This GeoPackage contains no feature layers')
+			bpy.ops.importgis.geopackage_layer('INVOKE_DEFAULT', filepath=self.filepath)
+		except Exception as exc:
+			self.report({'ERROR'}, str(exc))
+			return {'CANCELLED'}
+		return {'FINISHED'}
+
+
+class IMPORTGIS_OT_geopackage_layer(Operator):
+	bl_idname = "importgis.geopackage_layer"
+	bl_label = "Choose GeoPackage Layers"
+	bl_options = {'INTERNAL'}
+
+	filepath: StringProperty(options={'HIDDEN'})
+
+	def list_layers(self, context):
+		try:
+			names = tuple(row[0] for row in geopackage_layers(self.filepath))
+		except Exception:
+			log.warning('Cannot read GeoPackage layers', exc_info=True)
+			return []
+		if names not in _gpkg_layer_items:
+			_gpkg_layer_items[names] = [('ALL', 'All feature layers', 'Import every feature layer')]
+			_gpkg_layer_items[names].extend(('LAYER:' + name, name, '') for name in names)
+		return _gpkg_layer_items[names]
+
+	layer: EnumProperty(name="Layer", items=list_layers)
+
+	def invoke(self, context, event):
+		self.layer = 'ALL'
+		return context.window_manager.invoke_props_dialog(self)
+
+	def execute(self, context):
+		global _batch_files
+		try:
+			names = [row[0] for row in geopackage_layers(self.filepath)]
+		except Exception as exc:
+			self.report({'ERROR'}, 'Cannot read GeoPackage layers: %s' % exc)
+			return {'CANCELLED'}
+		if self.layer == 'ALL':
+			selected = names
+		elif self.layer.startswith('LAYER:') and self.layer[6:] in names:
+			selected = [self.layer[6:]]
+		else:
+			selected = []
+		if not selected:
+			self.report({'ERROR'}, 'Choose a feature layer')
+			return {'CANCELLED'}
+		_batch_files = [self.filepath + '|layer=' + name for name in selected]
+		_show_geopackage_import_options()
+		return {'FINISHED'}
+
+
 classes = [
+	IMPORTGIS_PG_layer_settings,
+	IMPORTGIS_OT_geopackage_select,
+	IMPORTGIS_OT_geopackage_layer,
 	IMPORTGIS_OT_ifc_map_conversion,
 	IMPORTGIS_OT_shapefile_file_dialog,
 	IMPORTGIS_OT_shapefile_props_dialog,

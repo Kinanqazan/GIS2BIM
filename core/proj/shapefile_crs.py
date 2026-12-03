@@ -83,18 +83,18 @@ def inspect_shapefile_crs(filepath):
 	return {'path': str(prj), 'crs': crs, 'candidates': matches}
 
 
-def inspect_shapefile_set(filepaths):
+def inspect_shapefile_set(filepaths, inspect_file=inspect_shapefile_crs):
 	"""Group selected files by exact .prj content, preserving per-file errors."""
 	groups = {}
 	errors = []
 	for filepath in filepaths:
 		try:
-			inspection = inspect_shapefile_crs(filepath)
+			inspection = inspect_file(filepath)
 			key = json.dumps(inspection['crs'], sort_keys=True)
 			if key not in groups:
 				groups[key] = {'crs': inspection['crs'], 'candidates': inspection['candidates'], 'files': []}
 			groups[key]['files'].append(str(filepath))
-		except (CRSInspectionError, OSError) as exc:
+		except (ValueError, OSError) as exc:
 			errors.append((str(filepath), str(exc)))
 	return list(groups.values()), errors
 

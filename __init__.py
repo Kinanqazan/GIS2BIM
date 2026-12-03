@@ -157,7 +157,9 @@ class VIEW3D_MT_menu_gis_import(bpy.types.Menu):
 	bl_label = "Import"
 	def draw(self, context):
 		if IMPORT_SHP:
-			self.layout.operator("importgis.shapefile_batch_file_dialog", icon_value=icons_dict["shp"].icon_id, text='Shapefile(s) (.shp)')
+			self.layout.operator("importgis.shapefile_batch_file_dialog", icon_value=icons_dict["shp"].icon_id, text='Shapefile / GeoJSON (.shp, .geojson, .json)')
+		if IMPORT_SHP:
+			self.layout.operator("importgis.geopackage_select", text="GeoPackage (.gpkg)", icon_value=icons_dict["shp"].icon_id)
 		if IMPORT_GEORASTER:
 			self.layout.operator("importgis.georaster", icon_value=icons_dict["raster"].icon_id, text="Georeferenced raster (.tif .jpg .jp2 .png)")
 		if IMPORT_OSM:
