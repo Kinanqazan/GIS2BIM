@@ -1,123 +1,26 @@
 # GIS2BIM
 
-GIS2BIM is a fork of the original [BlenderGIS](https://github.com/domlysz/BlenderGIS) by domlysz, extended with **IFC (Industry Foundation Classes)** integration for streamlined GIS-to-BIM workflows.
+GIS2BIM is a Blender add-on for importing GIS data and creating IFC elements for BIM workflows. It is based on the earlier BlenderGIS project, with a focus on GIS-to-BIM workflows.
 
-- **Blender minimum version required:** v2.83
-- **Current version:** 2.2.14
+![GIS2BIM vector layer import dialog](docs/images/shapefile-ifc-import.png)
 
-> **Note:** Since 2022, the OpenTopography web service requires an API key. Please register at [opentopography.org](https://opentopography.org) and request a key. This service is still free.
+## Features
 
-> **Note:** A [MapTiler API key](https://cloud.maptiler.com/) is required for searching and adding Coordinate Reference Systems (CRS) through the EPSG database. Set it in the add-on preferences.
-
----
+- Import Shapefiles, GeoJSON, and GeoPackages, including multiple GeoPackage layers.
+- Create IFC elements with Bonsai and transfer GIS attributes into IFC property sets. GeoPackage attribute groups are preserved as property sets.
+- Configure IFC classes, names, elevations, extrusion, point markers, and colors. GeoPackage layers can use shared settings or individual overrides.
+- Import georeferenced raster, OSM XML, and ESRI ASCII Grid data.
 
 ## Installation
 
-1. On the [repository page](https://github.com/Kinanqazan/BlenderGIS-IFC), choose **Code → Download ZIP**. Keep the ZIP intact.
-2. In Blender, open **Edit → Preferences → Add-ons** and choose **Install from Disk** from the menu in the top right.
-3. Select the downloaded ZIP, then enable **GIS2BIM**. The **GIS2BIM** menu appears in the 3D Viewport.
+1. Download the repository as a ZIP from [GitHub](https://github.com/Kinanqazan/GIS2BIM).
+2. In Blender, open **Edit → Preferences → Add-ons → Install from Disk** and choose the ZIP.
+3. Enable **GIS2BIM**. Its menu appears in the 3D Viewport.
 
-The ZIP must contain the complete repository, including the `core`, `operators`, `clients`, and `icons` directories. The GitHub-generated ZIP can be installed directly. If replacing a previous installation, remove the old copy first and restart Blender to avoid loading the wrong version. For IFC integration, enable Bonsai as described below.
+For IFC features, install and enable [Bonsai](https://bonsaibim.org/). GIS imports can also be used without creating IFC elements.
 
----
+## Compatibility
 
-## GIS-to-BIM Features
+Blender 2.83 or newer is required. Blender versions above 5 are currently not supported.
 
-![Batch shapefile import dialog showing IFC creation and georeferencing options](docs/images/shapefile-ifc-import.png)
-
-*The shapefile import dialog provides options for geometry, IFC elements, source CRS review, and IFC placement.*
-
-### IFC Class Assignment for Shapefile Import
-The biggest addition is seamless **IFC integration** when importing ESRI Shapefiles. This bridges GIS data directly into BIM workflows using [Bonsai](https://bonsaibim.org/) (formerly BlenderBIM).
-
-- **Create IFC elements:** When importing a shapefile, choose the IFC class (e.g., `IfcBuildingElementProxy`). This option is enabled by default.
-- **Predefined & User-Defined Types:** Optionally set IFC predefined types and user-defined types.
-- **Automatic Property Sets (Psets):** When importing with *"Separate Objects"* enabled, all shapefile attribute fields are automatically mapped to an IFC Property Set on each imported object. Set **Property set name** in the import options to choose its name; the default is `Pset_GIS_Attributes` (also used when the field is blank).
-- **Bonsai Integration:** Works directly with Bonsai's API to create proper IFC elements, export mesh geometry as IFC tessellation representations, and update the IFC navigation panel.
-- **GIS-only import:** Disable **Create IFC elements** to import without an active IFC project.
-
-See [`IFC_IMPORT_FEATURE.md`](./IFC_IMPORT_FEATURE.md) for detailed usage instructions and workflow examples.
-
-### Color features by attribute
-Enable **Separate objects**, then **Random color by field** and choose an attribute. Features with the same value share a color; the same value also receives the same color across imported files. With an active Bonsai IFC project and **Create IFC elements** enabled, the importer creates named IFC surface styles and assigns them to the element geometry. Use Material Preview or material colors in Solid view to see them in Blender. The colors are retained when the IFC is saved.
-
-### Point markers
-
-Enable **Convert points to 3D markers** to import shapefile points as solid spheres centered on their source coordinates. Set **Marker diameter** in scene units (default 1). The setting applies to point layers in single and batch imports; other geometry is unchanged. Point extrusion is ignored when markers are enabled. Use **Separate objects** to retain individual feature attributes on IFC elements. Large point layers produce larger models. Marker geometry is intended to improve IFC viewer visibility; test the saved IFC in your target viewer.
-
-### Batch Shapefile and GeoJSON Import
-Choose **Shapefile / GeoJSON (.shp, .geojson, .json)** in the GIS2BIM import menu. Select one or more files, including a mix of formats. Field-based elevation, extrusion, naming, and coloring use fields shared by all selected files; choose **Separate objects** for naming and coloring. Extrusion can also be set manually to the same distance for every feature. Elevation and extrusion values use scene units; no vertical coordinate transformation is performed.
-
-GeoJSON supports points, lines and polygons, including their multipart forms. The importer uses WGS 84 longitude and latitude unless the file declares a named EPSG CRS. For IFC georeferencing, select a projected target CRS and confirm any coordinate conversion. Polygons with interior rings and GeometryCollections must be processed in QGIS before importing.
-
-**Vertical gap per feature** optionally raises successive features by an increasing amount, continuing through the selected files in import order. For example, a gap of 0.01 m adds 0 m, 0.01 m, 0.02 m, and so on to their chosen elevations. This can reduce z-fighting between overlapping surfaces, but alters geometry and exported IFC elevations and can accumulate into a large overall height. The default is zero. Empty records can leave a larger step, and differing original elevations or extrusions can still overlap.
-
-### GeoPackage Import
-Choose **GeoPackage (.gpkg)** in the GIS2BIM import menu, select a file, then import all feature layers or choose a single layer. General settings apply to all layers. Open Layer overrides to change only selected settings for individual layers, including their IFC class, name, extrusion, point markers, marker diameter and colors. Separate objects and point markers are selected by default for GeoPackage imports so attributes and point geometry can be included. When separate objects and IFC assignment are enabled, QGIS attribute groups saved in the layer's default style become IFC property sets with the saved group names. When groups exist, their fields go into matching IFC property sets. Ungrouped fields are placed in Pset_GIS_Attributes. The GeoPackage fid is excluded unless enabled. A layer without groups uses Pset_GIS_Attributes for its fields. Raster layers are not listed.
-
-With **Separate objects** enabled, **Apply colors** offers **Random by attribute** or **QGIS layer color**. The QGIS option uses each layer’s saved default single-symbol fill, line or marker color for Blender materials and IFC surface styles. A layer without a supported saved style stops the import with an explanation before any layer is imported. Categorized, graduated, rule-based and data-defined symbol colors are not yet supported.
-
-The importer handles point, line and polygon geometries and multipart equivalents. Polygon interior rings and geometry collections require preprocessing in QGIS, as with the GeoJSON importer. Georeferenced IFC import currently requires 2D source geometry.
-
-### MapTiler Coordinates API
-Migrated CRS search from epsg.io to the [MapTiler Coordinates API](https://cloud.maptiler.com/). Requires a free API key configured in preferences.
-
-### Compatibility & Fixes
-- The add-on declares Blender 2.83 as its minimum and rejects Blender major versions above 5; individual workflows require compatible Bonsai and dependencies.
-- **macOS Apple Silicon (ARM)** support fixes for image I/O.
-- **Pillow** deprecation fixes for recent Python versions.
-- **pyshp** and reprojection engine updates.
-
----
-
-## Functionalities Overview
-
-### GIS Datafile Import
-Import in Blender most common GIS data formats: Shapefile and GeoJSON vector, raster image, GeoTIFF DEM, OpenStreetMap XML, and ESRI ASCII Grid.
-
-### Grab Geodata Directly from the Web
-Display dynamic web maps inside Blender's 3D view, request OpenStreetMap data (buildings, roads, etc.), and get true elevation data from the NASA SRTM mission.
-
-![](https://raw.githubusercontent.com/wiki/domlysz/blenderGIS/Blender28x/gif/bgis_demo_webdata.gif)
-
-### Additional GIS tools
-The menu also offers georeferenced raster, OpenStreetMap, and ASCII grid import,
-as well as web geodata and shapefile export. IFC element creation is currently
-available through the shapefile and GeoJSON importer; the other import tools do not directly
-create IFC elements. The inherited camera, object, mesh, and terrain-analysis
-operators remain in the add-on but are no longer shown in the main menu.
-
----
-
-## Requirements for IFC Features
-
-To use the full IFC functionality, install and enable:
-
-- **[Bonsai (BlenderBIM)](https://bonsaibim.org/)** — the free and open-source BIM authoring tool for Blender.
-- **IfcOpenShell** — usually bundled with Bonsai; required for Property Set creation.
-
-An active IFC4 project is required for the georeferenced shapefile-to-IFC workflow. For CRS inspection, install PROJ `projinfo` or QGIS; coordinate transformation currently requires a Windows QGIS installation with pyproj. GIS-only imports do not require Bonsai.
-
-The shapefile import dialogs show **Scene georeferencing** on the first import as well as later imports. Choose the shapefile's CRS, and use the scene CRS settings and the **+** beside Origin if you want to enter a projected scene origin before importing. If you leave the origin unset, the first shapefile's bounding-box centre is used automatically. Later imports reuse the scene origin so layers stay aligned; select **Specify shapefile CRS** if a later file uses a different CRS. Changing a scene origin after importing can move existing objects, depending on the georeferencing settings.
-
-To create separate IFC elements with their source attributes, open an IFC4 project in Bonsai and enable **Separate objects**. **Create IFC elements** is on by default. The importer reads the selected files’ `.prj` definitions using PROJ `projinfo` (on PATH or in a Windows QGIS installation). Coordinate transformation uses QGIS Python with pyproj on Windows. It uses the existing IFC CRS or suggests a target when the files share one projected CRS candidate. A fresh project with mixed or geographic inputs needs a projected metre-based target EPSG code. Verify suggested source matches in QGIS when identification is uncertain. Confirm coordinate conversion when a source and target differ. If the source CRS cannot be identified, verify and re-export the layer in QGIS.
-
-The importer sets the IFC map conversion from the shared local origin and keeps that origin for later imports. Save the IFC in Bonsai to carry the projected CRS and map conversion to other viewers. The World Coordinate System can stay at identity because map placement is stored in the map conversion. For georeferenced 2D layers, elevation and extrusion can be taken from fields or an existing mesh, but the importer does not transform vertical datums or infer real-world heights. Before federating models, compare a known point in the saved IFC with the GIS source and check placement in your viewer.
-
-Choose **IFC placement** on the first import into a fresh IFC4 project. **IFC map conversion** is the default. **Direct Site placement** writes the projected easting and northing into the Site placement for viewers that display those coordinates directly. Bonsai keeps the working geometry near the Blender origin. The direct IFC carries no map conversion or projected CRS declaration. You can add more layers to the active project using the same mode. To continue after restarting Blender, save and reopen the Blender scene as well as the IFC; reopening only the IFC in a fresh scene does not restore the required placement state. Start a fresh IFC4 project to use a different mode.
-
-If Bonsai's selected hybrid geometry kernel cannot load, the importer checks OpenCASCADE and switches Bonsai's project geometry setting to it when available. If neither kernel can be initialized, the import stops before IFC assignment. If an IFC assignment otherwise fails, check the logs and undo the import before retrying because the IFC model may have been partially changed.
-
----
-
-## Links
-
-- [Original BlenderGIS Wiki](https://github.com/domlysz/BlenderGIS/wiki/Home)
-- [Original BlenderGIS FAQ](https://github.com/domlysz/BlenderGIS/wiki/FAQ)
-- [Original Quick Start Guide](https://github.com/domlysz/BlenderGIS/wiki/Quick-start)
-- [Flowchart](https://raw.githubusercontent.com/wiki/domlysz/blenderGIS/flowchart.jpg)
-- [IFC Import Feature Documentation](./IFC_IMPORT_FEATURE.md)
-
-## Development and checks
-
-Run the dependency-light tests from the repository root with `python -m unittest discover -s tests -p "test_*.py" -v`. The coordinate worker tests require pyproj; without it they are skipped. The `tests/blender_*.py` scripts exercise Blender and, where indicated, Bonsai/IfcOpenShell. Some integration scripts require local GIS example data in `test-data/Examples GIS/`; this folder is excluded from Git.
+For detailed IFC import and coordinate setup, see [IFC Import Feature](IFC_IMPORT_FEATURE.md).
