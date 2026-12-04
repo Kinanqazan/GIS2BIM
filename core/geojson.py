@@ -6,7 +6,7 @@ import math
 import os
 import re
 
-Shape = namedtuple('Shape', 'shapeType points parts z')
+Shape = namedtuple('Shape', 'shapeType points parts z polygon_groups part_types', defaults=[None, None])
 Feature = namedtuple('Feature', 'shape record')
 
 
@@ -32,7 +32,23 @@ def _source_crs(document):
 
 def _shape(geometry):
     kind = geometry['type']
+    if kind == 'GeometryCollection':
+        shapes = [_shape(item) for item in geometry['geometries']]
+        if not shapes:
+            raise ValueError('Empty GeometryCollection')
+        points, parts, heights, groups, part_types = [], [], [], [], []
+        for shape in shapes:
+            start_point, start_part = len(points), len(parts)
+            points.extend(shape.points)
+            heights.extend(shape.z)
+            parts.extend(start_point + part for part in shape.parts)
+            groups.extend([[start_part + index for index in group] for group in shape.polygon_groups or []])
+            part_types.extend(shape.part_types or [shape.shapeType] * len(shape.parts))
+        return Shape(shapes[0].shapeType, points, parts, heights, groups, part_types)
+    if kind not in ('Point', 'MultiPoint', 'LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'):
+        raise ValueError('Unsupported vector geometry: ' + str(kind))
     coords = geometry['coordinates']
+    polygon_groups = None
     if kind in ('Point', 'MultiPoint'):
         number = 1
         parts = [[coords] if kind == 'Point' else coords]
@@ -43,15 +59,17 @@ def _shape(geometry):
         number = 5
         polygons = [coords] if kind == 'Polygon' else coords
         parts = []
+        polygon_groups = []
         for rings in polygons:
-            if len(rings) != 1:
-                raise ValueError('Polygons with interior rings require triangulation in QGIS before import')
-            parts.append(rings[0])
+            if not rings:
+                raise ValueError('Polygon contains no rings')
+            polygon_groups.append(list(range(len(parts), len(parts) + len(rings))))
+            parts.extend(rings)
     else:
         raise ValueError('Unsupported GeoJSON geometry: ' + str(kind))
     points, starts, heights = [], [], []
     has_z = False
-    for part in parts:
+    for part_index, part in enumerate(parts):
         if not isinstance(part, list) or len(part) < {1: 1, 3: 2, 5: 4}[number]:
             raise ValueError('Too few coordinates in ' + kind)
         for pos in part:
@@ -61,8 +79,10 @@ def _shape(geometry):
         if number == 5:
             if part[0] != part[-1]:
                 raise ValueError('Polygon ring is not closed')
-            # The mesh builder accepts clockwise exterior rings.
-            if sum((b[0]-a[0]) * (b[1]+a[1]) for a, b in zip(part, part[1:])) < 0:
+            # The mesh builder expects clockwise exteriors and counterclockwise holes.
+            is_hole = any(part_index in group[1:] for group in polygon_groups)
+            clockwise = sum((b[0]-a[0]) * (b[1]+a[1]) for a, b in zip(part, part[1:])) >= 0
+            if clockwise == is_hole:
                 part = reversed(part)
         starts.append(len(points))
         for pos in part:
@@ -71,7 +91,7 @@ def _shape(geometry):
             heights.append(pos[2] if len(pos) == 3 else 0)
     if not points:
         raise ValueError('Empty ' + kind)
-    return Shape(number + (10 if has_z else 0), points, starts, heights)
+    return Shape(number + (10 if has_z else 0), points, starts, heights, polygon_groups)
 
 
 class GeoJSONReader:
@@ -115,7 +135,7 @@ class GeoJSONReader:
             except (TypeError, KeyError, ValueError, OverflowError) as exc:
                 raise ValueError('GeoJSON feature %d: %s' % (index, exc)) from exc
             self.records.append((shape, props))
-            self.shape_types.add(shape.shapeType)
+            self.shape_types.update(shape.part_types or [shape.shapeType])
             for x, y in shape.points:
                 self.bbox = [min(self.bbox[0], x), min(self.bbox[1], y),
                              max(self.bbox[2], x), max(self.bbox[3], y)]

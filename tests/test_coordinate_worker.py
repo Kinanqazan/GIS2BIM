@@ -18,8 +18,11 @@ class CoordinateWorkerTests(unittest.TestCase):
 		self.assertAlmostEqual(result['points'][0][1], 5400000.0, places=6)
 
 	def test_geographic_target_is_rejected(self):
+		from pyproj import network
+		original = network.is_network_enabled()
 		with self.assertRaisesRegex(ValueError, 'must be projected'):
 			worker.main({'source': 'EPSG:25832', 'target': 'EPSG:4326'})
+		self.assertEqual(network.is_network_enabled(), original)
 
 	def test_real_example_to_db_ref(self):
 		result = worker.main({'source': 'EPSG:4326', 'target': 'EPSG:9933',

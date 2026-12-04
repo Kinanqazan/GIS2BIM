@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 
 from .geojson import GeoJSONReader, _shape
+from .curve_geometry import linearize_curves
 
 SEPARATOR = '|layer='
 
@@ -27,6 +28,20 @@ def connect(path):
 def layers(path):
     with closing(connect(path)) as db:
         return db.execute("SELECT table_name FROM gpkg_contents WHERE data_type='features' ORDER BY table_name").fetchall()
+
+
+def layer_bounds(reference):
+    """Return the stored feature-layer extent, if the package provides one."""
+    parts = split_layer(reference)
+    if len(parts) != 2:
+        return None
+    with closing(connect(parts[0])) as db:
+        try:
+            row = db.execute('SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name=?',
+                             (parts[1],)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    return tuple(row) if row and all(value is not None for value in row) else None
 
 
 @lru_cache(maxsize=32)
@@ -80,6 +95,8 @@ def _wkb(data, offset):
         return {'type': 'Point', 'coordinates': point()}, offset
     if kind == 2:
         return {'type': 'LineString', 'coordinates': points()}, offset
+    if kind == 8:
+        return {'type': 'CircularString', 'coordinates': points()}, offset
     if kind == 3:
         return {'type': 'Polygon', 'coordinates': [points() for _ in range(integer())]}, offset
     if kind in (4, 5, 6):
@@ -91,6 +108,21 @@ def _wkb(data, offset):
                 raise ValueError('Unexpected GeoPackage multipart geometry')
             result.append(item['coordinates'])
         return {'type': 'Multi' + expected, 'coordinates': result}, offset
+    if kind in (7, 9, 10, 11, 12):
+        name, allowed = {
+            7: ('GeometryCollection', None),
+            9: ('CompoundCurve', {'LineString', 'CircularString'}),
+            10: ('CurvePolygon', {'LineString', 'CircularString', 'CompoundCurve'}),
+            11: ('MultiCurve', {'LineString', 'CircularString', 'CompoundCurve'}),
+            12: ('MultiSurface', {'Polygon', 'CurvePolygon'}),
+        }[kind]
+        geometries = []
+        for _ in range(integer()):
+            item, offset = _wkb(data, offset)
+            if allowed is not None and item['type'] not in allowed:
+                raise ValueError('Unexpected geometry in GeoPackage ' + name)
+            geometries.append(item)
+        return {'type': name, 'geometries': geometries}, offset
     raise ValueError('Unsupported GeoPackage WKB geometry type %s' % kind)
 
 
@@ -142,10 +174,10 @@ def layer_color(reference):
     path, layer = parts
     with closing(connect(path)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='layer_styles'").fetchone():
-            raise ValueError('No saved QGIS style for layer ' + layer)
+            raise ValueError('No saved QGIS style for layer ' + layer + '. Turn off Apply colors or choose Random by attribute.')
         rows = db.execute('SELECT styleQML FROM layer_styles WHERE f_table_name=? ORDER BY useAsDefault DESC, id DESC', (layer,)).fetchall()
     if not rows or not rows[0][0]:
-        raise ValueError('No saved QGIS style for layer ' + layer)
+        raise ValueError('No saved QGIS style for layer ' + layer + '. Turn off Apply colors or choose Random by attribute.')
     try:
         root = ET.fromstring(rows[0][0])
         renderer = root.find('./renderer-v2')
@@ -206,11 +238,11 @@ class GeoPackageReader(GeoJSONReader):
                     geom = _geometry(blob)
                     if geom is None:
                         continue
-                    shape = _shape(geom)
+                    shape = _shape(linearize_curves(geom))
                 except (ValueError, KeyError, TypeError, struct.error) as exc:
                     raise ValueError('GeoPackage layer %s: %s' % (layer, exc)) from exc
                 self.records.append((shape, row))
-                self.shape_types.add(shape.shapeType)
+                self.shape_types.update(shape.part_types or [shape.shapeType])
                 for x, y in shape.points:
                     self.bbox = [min(self.bbox[0], x), min(self.bbox[1], y), max(self.bbox[2], x), max(self.bbox[3], y)]
         self.numRecords = len(self.records)

@@ -4,26 +4,30 @@ import json
 import re
 import random
 import hashlib
+import zlib
+from functools import lru_cache
 import bpy
 from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty, IntProperty
 from bpy.types import Operator
 import bmesh
 import math
 from mathutils import Vector
+from mathutils.geometry import tessellate_polygon
 
 import logging
 log = logging.getLogger(__name__)
 
 from ..core.lib.shapefile import Reader as shpReader
 
-from ..core.geopackage import geopackage_reader, is_geopackage, layer_color as geopackage_layer_color, layer_metadata as geopackage_layer_metadata, layers as geopackage_layers, split_layer
+from ..core.geopackage import geopackage_reader, is_geopackage, layer_bounds as geopackage_layer_bounds, layer_color as geopackage_layer_color, layer_metadata as geopackage_layer_metadata, layers as geopackage_layers, split_layer
 from ..core.geojson import GeoJSONReader, geojson_reader, is_geojson
+from ..core.shapefile_encoding import shapefile_encoding
 from ..geoscene import GeoScene, georefManagerLayout
 from ..prefs import PredefCRS
 from ..core import BBOX
 from ..core import bonsai_pset_display
 from ..core.proj import Reproj
-from ..core.proj.shapefile_crs import CRSInspectionError, inspect_shapefile_crs, inspect_shapefile_set, transform_coordinates
+from ..core.proj.shapefile_crs import CRSInspectionError, inspect_shapefile_crs, inspect_shapefile_set, suggest_wgs84_utm, transform_coordinates
 from ..core.ifc_georeference import (GeoreferenceError, create_map_conversion, existing_map_origin,
 	set_direct_site_placement, validate_new_direct_placement, validate_new_map_conversion)
 from ..core.utils import perf_clock
@@ -38,6 +42,40 @@ def _get_bonsai_tool():
 	"""
 	tool = sys.modules.get("bonsai.tool")
 	return tool if tool is not None and hasattr(tool, "Ifc") else None
+
+
+_ifc_class_items_cache = {}
+_ifc_class_fallback = [
+	(name, name, '', 0 if name == 'IfcBuildingElementProxy' else zlib.crc32(name.encode()) & 0x7fffffff)
+	for name in ('IfcBuildingElementProxy', 'IfcBeam', 'IfcBuilding', 'IfcBuildingStorey',
+		'IfcColumn', 'IfcSite', 'IfcSlab', 'IfcSpace', 'IfcWall')]
+
+
+def _ifc_class_items(self, context):
+	"""List concrete IFC products from the active model's schema."""
+	tool = _get_bonsai_tool()
+	try:
+		model = tool.Ifc.get() if tool else None
+		schema_name = model.schema_identifier if model else 'IFC4'
+	except Exception:
+		schema_name = 'IFC4'
+	if schema_name not in _ifc_class_items_cache:
+		try:
+			import ifcopenshell
+			import ifcopenshell.util.schema
+			schema = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema_name)
+			product = schema.declaration_by_name('IfcProduct')
+			names = {item.name() for item in ifcopenshell.util.schema.get_subtypes(product)
+				if not item.is_abstract()}
+		except (ImportError, RuntimeError, AttributeError, ValueError):
+			# IFC creation needs Bonsai; keep a useful selection when it is unavailable.
+			return _ifc_class_fallback
+		names = sorted(names, key=lambda name: (name != 'IfcBuildingElementProxy', name))
+		# Blender stores enum values as integers; stable values survive schema changes.
+		_ifc_class_items_cache[schema_name] = [
+			(name, name, '', 0 if name == 'IfcBuildingElementProxy' else zlib.crc32(name.encode()) & 0x7fffffff)
+			for name in names]
+	return _ifc_class_items_cache[schema_name]
 
 
 def _prepare_ifc_geometry(context, model):
@@ -255,16 +293,36 @@ def assign_ifc_class_to_object(obj, ifc_class, predefined_type="", user_defined_
 		log.info(f"Assigned IFC class '{ifc_class}' to object '{obj.name}' using custom properties")
 		return True
 
-PKG, SUBPKG = __package__.split('.', maxsplit=1)
+PKG, SUBPKG = __package__.rsplit('.', maxsplit=1)
 
 # Temporary storage for batch import file paths
 _batch_files = []
 
 
+def _selected_layer_files(files, settings):
+	if not settings:
+		return list(files)
+	enabled = {item.filepath for item in settings if item.enabled}
+	return [path for path in files if path in enabled]
+
+
 def _vector_reader(path):
 	if is_geopackage(path):
 		return geopackage_reader(path)
-	return geojson_reader(path) if is_geojson(path) else shpReader(path)
+	return geojson_reader(path) if is_geojson(path) else shpReader(path, encoding=shapefile_encoding(path))
+
+
+def _validate_shapefile_text(path):
+	"""Fail on unreadable DBF text before creating any imported elements."""
+	if is_geojson(path) or is_geopackage(path):
+		return
+	try:
+		with _vector_reader(path) as reader:
+			for _ in reader.iterRecords():
+				pass
+	except UnicodeDecodeError as exc:
+		raise ValueError('Cannot read text in %s using %s. Check its .cpg encoding.'
+			% (os.path.basename(path), exc.encoding)) from exc
 
 
 def _vector_fields(reader):
@@ -382,6 +440,41 @@ def _direct_project_state(scene, model):
 	return state if state and len(projects) == 1 and state[0] == projects[0].GlobalId else None
 
 
+@lru_cache(maxsize=32)
+def _wgs84_target_from_files(file_versions):
+	bounds = []
+	for path, _, _ in file_versions:
+		if is_geopackage(path):
+			bounds.append(geopackage_layer_bounds(path))
+		else:
+			with _vector_reader(path) as reader:
+				bounds.append(tuple(reader.bbox))
+	if not bounds or not all(bounds):
+		return ''
+	extent = (min(b[0] for b in bounds), min(b[1] for b in bounds),
+		max(b[2] for b in bounds), max(b[3] for b in bounds))
+	return suggest_wgs84_utm(extent) or ''
+
+
+def _suggest_wgs84_target(files):
+	try:
+		versions = []
+		for path in files:
+			stat = os.stat(split_layer(path)[0] if is_geopackage(path) else path)
+			versions.append((path, stat.st_mtime_ns, stat.st_size))
+		return _wgs84_target_from_files(tuple(versions))
+	except (ValueError, OSError, TypeError):
+		return ''
+
+
+def _suggested_ifc_crs(operator):
+	settings = getattr(operator, 'layerSettings', None)
+	matches = json.loads(getattr(operator, 'crsMatches', '') or '[]')
+	if settings and matches and all(source == 'EPSG:4326' for source, _ in matches):
+		return _suggest_wgs84_target(_selected_layer_files(_batch_files, settings))
+	return operator.suggestedCRS
+
+
 def _init_crs_dialog(operator, files, scene):
 	groups, errors = inspect_shapefile_set(files, _inspect_vector_crs)
 	operator.suggestedCRS = ''
@@ -408,6 +501,10 @@ def _init_crs_dialog(operator, files, scene):
 		candidates = {group['candidates'][0][0] for group in groups}
 		if len(candidates) == 1:
 			candidate = candidates.pop()
+			if candidate == 'EPSG:4326':
+				operator.suggestedCRS = _suggest_wgs84_target(files)
+				operator.targetCRS = '' if getattr(operator, 'layerSettings', None) else operator.suggestedCRS
+				return
 			if any(group['crs']['type'] == 'NamedCRS' for group in groups):
 				try:
 					# Verify that a named source is a projected, metre-based IFC target.
@@ -432,16 +529,17 @@ def _draw_ifc_crs(operator):
 		box.label(text='Writes Site coordinates without an IFC map conversion.', icon='INFO')
 	matches = json.loads(operator.crsMatches or '[]')
 	uncertain = any(confidence < 100 for _, confidence in matches)
+	suggestion = _suggested_ifc_crs(operator)
 	if operator.projectCRS:
 		box.label(text='Existing IFC CRS: ' + operator.projectCRS)
-	elif operator.suggestedCRS:
-		label = 'Suggested IFC target: ' if uncertain else 'Detected IFC target: '
-		box.label(text=label + operator.suggestedCRS)
+	elif suggestion:
+		label = 'Suggested IFC target: ' if uncertain or any(source != suggestion for source, _ in matches) else 'Detected IFC target: '
+		box.label(text=label + suggestion)
 		box.prop(operator, 'overrideTarget')
 		if operator.overrideTarget:
 			box.prop(operator, 'targetCRS')
 	else:
-		box.label(text='Choose a projected CRS for this IFC project.')
+		box.label(text='Select layers in one area or enter the projected IFC target CRS.')
 		box.prop(operator, 'targetCRS')
 	target = _selected_ifc_crs(operator)
 	reproject = bool(target) and any(source != target for source, _ in matches)
@@ -454,14 +552,18 @@ def _draw_ifc_crs(operator):
 	elif uncertain:
 		box.prop(operator, 'confirmCRS')
 	elif reproject:
-		box.prop(operator, 'confirmCRS', text='Confirm coordinate conversion')
+		box.prop(operator, 'confirmCRS', text='Confirm IFC target CRS and coordinate conversion')
 
 
 def _selected_ifc_crs(operator):
 	if operator.projectCRS:
 		return operator.projectCRS.strip().upper()
-	if operator.suggestedCRS and not operator.overrideTarget:
-		return operator.suggestedCRS
+	if not operator.overrideTarget:
+		suggestion = _suggested_ifc_crs(operator)
+		if suggestion:
+			return suggestion
+		if getattr(operator, 'layerSettings', None) and operator.suggestedCRS and operator.targetCRS == operator.suggestedCRS:
+			return ''
 	return operator.targetCRS.strip().upper()
 
 
@@ -473,6 +575,12 @@ def _ifc_crs_plan(operator, files, scene):
 		# This also checks for an existing IFC CRS before considering the source.
 		_init_crs_dialog(operator, files, scene)
 		target = _selected_ifc_crs(operator)
+		if not target:
+			_, errors = inspect_shapefile_set(files, _inspect_vector_crs)
+			if errors:
+				raise CRSInspectionError(errors[0][1])
+	if not target:
+		raise CRSInspectionError('No single target CRS could be suggested. Select layers in one area or enter your project\'s projected EPSG code.')
 	if not re.fullmatch(r'EPSG:[0-9]+', target):
 		raise CRSInspectionError('Enter a projected target EPSG code, for example EPSG:25832')
 	tool = _get_bonsai_tool()
@@ -817,10 +925,10 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 			description="Assign IFC class to imported objects for Bonsai/BlenderBIM",
 			default=True )
 	
-	ifcClass: StringProperty(
+	ifcClass: EnumProperty(
 			name="IFC Class",
-			description="IFC class name (e.g., IfcBuilding, IfcSite, IfcBuildingElementProxy)",
-			default="IfcBuildingElementProxy" )
+			description="Choose an IFC class from the active project's schema",
+			items=_ifc_class_items )
 	
 	ifcPredefinedType: StringProperty(
 			name="IFC Predefined Type",
@@ -873,8 +981,6 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 		ifc.prop(self, 'assignIFC')
 		if self.assignIFC:
 			ifc.prop(self, 'ifcClass')
-			ifc.prop(self, 'ifcPredefinedType')
-			ifc.prop(self, 'ifcUserDefinedType')
 			if self.separateObjects:
 				ifc.prop(self, 'psetName')
 
@@ -950,8 +1056,8 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 
 		# Prepare IFC parameters
 		ifcClass = self.ifcClass if self.assignIFC else ""
-		ifcPredefinedType = self.ifcPredefinedType if self.assignIFC else ""
-		ifcUserDefinedType = self.ifcUserDefinedType if self.assignIFC else ""
+		ifcPredefinedType = ""
+		ifcUserDefinedType = ""
 
 		# Prepare coloring parameters
 		colorField = self.fieldColorName if self.separateObjects and self.useRandomColor else ""
@@ -1040,6 +1146,12 @@ class IMPORTGIS_OT_shapefile(Operator):
 		bpy.context.window.cursor_set('DEFAULT')
 
 	def execute(self, context):
+
+		try:
+			_validate_shapefile_text(self.filepath)
+		except (ValueError, OSError) as exc:
+			self.report({'ERROR'}, str(exc))
+			return {'CANCELLED'}
 
 		prefs = bpy.context.preferences.addons[PKG].preferences
 		ifc_failures = 0
@@ -1271,7 +1383,9 @@ class IMPORTGIS_OT_shapefile(Operator):
 			#Deal with multipart features
 			#If the shape record has multiple parts, the 'parts' attribute will contains the index of
 			#the first point of each part. If there is only one part then a list containing 0 is returned
-			if (shpType == 'PointZ' or shpType == 'Point'): #point layer has no attribute 'parts'
+			if getattr(shape, 'part_types', None):
+				partsIdx = shape.parts
+			elif (shpType == 'PointZ' or shpType == 'Point'): #point layer has no attribute 'parts'
 				partsIdx = [0]
 			else:
 				try: #prevent "_shape object has no attribute parts" error
@@ -1306,6 +1420,56 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 			#Iter over parts
 			for j in range(nbParts):
+				partType = featureType[shape.part_types[j]] if getattr(shape, 'part_types', None) else shpType
+				polygon_groups = getattr(shape, 'polygon_groups', None) or []
+				hole_group = next((group for group in polygon_groups if len(group) > 1 and j in group), None)
+				if hole_group:
+					if j != hole_group[0]:
+						continue
+					rings = []
+					for part_index in hole_group:
+						start = partsIdx[part_index]
+						end = partsIdx[part_index + 1] if part_index + 1 < nbParts else nbPts
+						ring = []
+						for k, pt in enumerate(pts[start:end-1]):
+							if self.elevSource == 'OBJ':
+								z = rayCaster.rayCast(x=pt[0]-dx, y=pt[1]-dy).loc.z
+							elif self.elevSource == 'FIELD':
+								try:
+									z = float(record[zFieldIdx])
+								except (ValueError, TypeError):
+									z = 0
+							elif self.elevSource == 'MANUAL':
+								z = self.manualElevation
+							elif partType[-1] == 'Z' and self.elevSource == 'GEOM':
+								z = shape.z[start+k]
+							else:
+								z = 0
+							ring.append(Vector((pt[0]-dx, pt[1]-dy, z + (self.featureStart+i)*self.verticalGap)))
+						rings.append(ring)
+					triangles = tessellate_polygon(rings)
+					if not triangles:
+						raise ValueError('Unable to build polygon with interior rings')
+					verts = [bm.verts.new(point) for ring in rings for point in ring]
+					faces = []
+					for triangle in triangles:
+						face = bm.faces.new([verts[index] for index in triangle])
+						face.normal_update()
+						if face.normal.z < 0:
+							face.normal_flip()
+						faces.append(face)
+					if offset > 0:
+						normal = sum((face.normal for face in faces), Vector()).normalized()
+						vect = normal * offset if self.extrusionAxis == 'NORMAL' else Vector((0, 0, offset))
+						extruded = bmesh.ops.extrude_face_region(bm, geom=faces)
+						new_verts = [elem for elem in extruded['geom'] if isinstance(elem, bmesh.types.BMVert)]
+						if self.elevSource == 'OBJ':
+							z = max(vertex.co.z for vertex in new_verts) + offset
+							for vertex in new_verts:
+								vertex.co.z = z
+						else:
+							bmesh.ops.translate(bm, verts=new_verts, vec=vect)
+					continue
 
 				# EXTRACT 3D GEOM
 
@@ -1335,7 +1499,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 					elif self.elevSource == 'MANUAL':
 						z = self.manualElevation
 
-					elif shpType[-1] == 'Z' and self.elevSource == 'GEOM':
+					elif partType[-1] == 'Z' and self.elevSource == 'GEOM':
 						z = shape.z[idx1:idx2][k]
 
 					else:
@@ -1350,7 +1514,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 				# BUILD BMESH
 
 				# POINTS
-				if (shpType == 'PointZ' or shpType == 'Point'):
+				if (partType == 'PointZ' or partType == 'Point'):
 					if self.pointMarkers:
 						for pt in geom:
 							marker = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8,
@@ -1363,7 +1527,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 							bmesh.ops.translate(bm, verts=result['verts'], vec=(0, 0, offset))
 
 				# LINES
-				if (shpType == 'PolyLine' or shpType == 'PolyLineZ'):
+				if (partType == 'PolyLine' or partType == 'PolyLineZ'):
 					verts = [bm.verts.new(pt) for pt in geom]
 					edges = []
 					for edge_index in range(len(geom)-1):
@@ -1377,7 +1541,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 						bmesh.ops.translate(bm, verts=verts, vec=vect)
 
 				# NGONS
-				if (shpType == 'Polygon' or shpType == 'PolygonZ'):
+				if (partType == 'Polygon' or partType == 'PolygonZ'):
 					#According to the shapefile spec, polygons points are clockwise and polygon holes are counterclockwise
 					#in Blender face is up if points are in anticlockwise order
 					geom.reverse() #face up
@@ -1660,7 +1824,7 @@ class IMPORTGIS_PG_layer_settings(bpy.types.PropertyGroup):
 	overrideMarkers: BoolProperty(name='Point markers', default=False)
 	overrideMarkerDiameter: BoolProperty(name='Marker diameter', default=False)
 	overrideColor: BoolProperty(name='Colors', default=False)
-	ifcClass: StringProperty(name='IFC class', default='IfcBuildingElementProxy')
+	ifcClass: EnumProperty(name='IFC class', items=_ifc_class_items)
 	ifcPredefinedType: StringProperty(name='Predefined type', default='')
 	ifcUserDefinedType: StringProperty(name='User-defined type', default='')
 	nameField: EnumProperty(name='Object name', items=_layer_name_fields)
@@ -1685,8 +1849,8 @@ def _effective_layer_options(operator, item, qgis_colors):
 		'fieldObjName': operator.fieldObjName if operator.separateObjects and operator.useFieldName else '',
 		'extrusionAxis': operator.extrusionAxis,
 		'ifcClass': operator.ifcClass if operator.assignIFC else '',
-		'ifcPredefinedType': operator.ifcPredefinedType if operator.assignIFC else '',
-		'ifcUserDefinedType': operator.ifcUserDefinedType if operator.assignIFC else '',
+		'ifcPredefinedType': '',
+		'ifcUserDefinedType': '',
 		'useRandomColor': operator.separateObjects and operator.useRandomColor and not qgis_colors,
 		'useQGISColor': qgis_colors,
 		'fieldColorName': operator.fieldColorName if operator.separateObjects and operator.useRandomColor and not qgis_colors else '',
@@ -1705,8 +1869,7 @@ def _effective_layer_options(operator, item, qgis_colors):
 		options['fieldObjName'] = item.nameField if item.nameField != '__DEFAULT__' else ''
 	if item.overrideIfc:
 		options.update(ifcClass=item.ifcClass if operator.assignIFC else '',
-			ifcPredefinedType=item.ifcPredefinedType if operator.assignIFC else '',
-			ifcUserDefinedType=item.ifcUserDefinedType if operator.assignIFC else '')
+			ifcPredefinedType='', ifcUserDefinedType='')
 	if item.overrideColor:
 		options.update(useRandomColor=item.colorMode == 'RANDOM', useQGISColor=item.colorMode == 'QGIS',
 			fieldColorName=item.colorField if item.colorMode == 'RANDOM' else '')
@@ -1823,10 +1986,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			description="Assign IFC class to imported objects for Bonsai/BlenderBIM",
 			default=True )
 
-	ifcClass: StringProperty(
+	ifcClass: EnumProperty(
 			name="IFC Class",
-			description="IFC class name (e.g., IfcBuilding, IfcSite, IfcBuildingElementProxy)",
-			default="IfcBuildingElementProxy" )
+			description="Choose an IFC class from the active project's schema",
+			items=_ifc_class_items )
 
 	ifcPredefinedType: StringProperty(
 			name="IFC Predefined Type",
@@ -1870,8 +2033,6 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		ifc.prop(self, 'assignIFC')
 		if self.assignIFC:
 			ifc.prop(self, 'ifcClass')
-			ifc.prop(self, 'ifcPredefinedType')
-			ifc.prop(self, 'ifcUserDefinedType')
 			if geopackage and self.separateObjects:
 				ifc.prop(self, 'includeGeoPackageFid')
 			if self.separateObjects and not geopackage:
@@ -1879,12 +2040,16 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 
 		if geopackage:
 			layers = layout.box()
+			layers.label(text='GeoPackage layers')
 			layers.prop(self, 'perLayerSettings', text='Layer overrides',
 				icon='TRIA_DOWN' if self.perLayerSettings else 'TRIA_RIGHT', emboss=False)
-			if self.perLayerSettings:
-				for item in self.layerSettings:
-					row = layers.row(align=True)
-					row.prop(item, 'enabled', text='')
+			if not self.perLayerSettings:
+				layers.label(text='%d of %d layers selected' % (
+					sum(1 for item in self.layerSettings if item.enabled), len(self.layerSettings)))
+			for item in self.layerSettings if self.perLayerSettings else ():
+				row = layers.row(align=True)
+				row.prop(item, 'enabled', text='')
+				if self.perLayerSettings:
 					row.prop(item, 'showOverrides', text=split_layer(item.filepath)[1],
 						icon='TRIA_DOWN' if item.showOverrides else 'TRIA_RIGHT', emboss=False)
 					if not item.enabled or not item.showOverrides:
@@ -1894,8 +2059,6 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 						box.prop(item, 'overrideIfc')
 						if item.overrideIfc:
 							box.prop(item, 'ifcClass')
-							box.prop(item, 'ifcPredefinedType')
-							box.prop(item, 'ifcUserDefinedType')
 					if self.separateObjects:
 						box.prop(item, 'overrideName')
 						if item.overrideName:
@@ -1923,6 +2086,8 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 							row.prop(item, 'colorMode')
 							if item.colorMode == 'RANDOM':
 								row.prop(item, 'colorField', text='')
+				else:
+					row.label(text=split_layer(item.filepath)[1])
 
 		geoscn = GeoScene()
 		_draw_crs_preview(layout, self.crsPreview)
@@ -1959,13 +2124,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					item = self.layerSettings.add()
 					item.filepath = path
 					item.ifcClass = self.ifcClass
-					item.ifcPredefinedType = self.ifcPredefinedType
-					item.ifcUserDefinedType = self.ifcUserDefinedType
 					item.pointMarkers = self.pointMarkers
 					item.pointMarkerDiameter = self.pointMarkerDiameter
-				self.pointMarkers = any(geopackage_layer_metadata(path)['geometry_type'] in ('POINT', 'MULTIPOINT')
-					or (geopackage_layer_metadata(path)['geometry_type'] == 'GEOMETRY'
-						and bool(_shape_types(_vector_reader(path)) & {1, 11})) for path in _batch_files)
+				self.pointMarkers = any(geopackage_layer_metadata(path)['geometry_type'] in
+					('POINT', 'MULTIPOINT', 'GEOMETRY') for path in _batch_files)
 			except Exception as exc:
 				self.layerSettings.clear()
 				self.report({'ERROR'}, 'Cannot inspect GeoPackage layers: %s' % exc)
@@ -1977,8 +2139,8 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 	def execute(self, context):
 		global _batch_files
 		per_layer = self.perLayerSettings and bool(self.layerSettings)
-		layer_configs = {item.filepath: item for item in self.layerSettings if item.enabled} if per_layer else {}
-		selected_files = [path for path in _batch_files if path in layer_configs] if per_layer else list(_batch_files)
+		layer_configs = {item.filepath: item for item in self.layerSettings if item.enabled}
+		selected_files = _selected_layer_files(_batch_files, self.layerSettings)
 		if not selected_files:
 			self.report({'ERROR'}, 'Select at least one layer to import')
 			return {'CANCELLED'}
@@ -1987,7 +2149,9 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		layer_options_by_path = {}
 		try:
 			for path in selected_files:
-				item = layer_configs.get(path)
+				if len(selected_files) > 1:
+					_validate_shapefile_text(path)
+				item = layer_configs.get(path) if per_layer else None
 				options = _effective_layer_options(self, item, qgis_colors)
 				layer_options_by_path[path] = options
 				if len(selected_files) > 1 and not (self.assignIFC and self.georefIFC):
@@ -2121,11 +2285,13 @@ class IMPORTGIS_OT_geopackage_select(Operator):
 		return {'RUNNING_MODAL'}
 
 	def execute(self, context):
+		global _batch_files
 		try:
 			found = geopackage_layers(self.filepath)
 			if not found:
 				raise ValueError('This GeoPackage contains no feature layers')
-			bpy.ops.importgis.geopackage_layer('INVOKE_DEFAULT', filepath=self.filepath)
+			_batch_files = [self.filepath + '|layer=' + row[0] for row in found]
+			_show_geopackage_import_options()
 		except Exception as exc:
 			self.report({'ERROR'}, str(exc))
 			return {'CANCELLED'}

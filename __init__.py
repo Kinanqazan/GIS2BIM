@@ -22,15 +22,15 @@ import bpy
 bl_info = {
 	'name': 'GIS2BIM',
 	'description': 'Import GIS data and create IFC elements for BIM workflows',
-	'author': 'domlysz',
+	'author': 'Kinanqazan',
 	'license': 'GPL',
 	'deps': '',
-	'version': (2, 2, 14),
+	'version': (1, 0, 0),
 	'blender': (2, 83, 0),
 	'location': 'View3D > GIS2BIM',
 	'warning': '',
-	'wiki_url': 'https://github.com/domlysz/BlenderGIS/wiki',
-	'tracker_url': 'https://github.com/domlysz/BlenderGIS/issues',
+	'wiki_url': 'https://github.com/Kinanqazan/GIS2BIM',
+	'tracker_url': 'https://github.com/Kinanqazan/GIS2BIM/issues',
 	'link': '',
 	'support': 'COMMUNITY',
 	'category': '3D View'
@@ -61,8 +61,14 @@ BASEMAPS = True
 DROP = True
 EARTH_SPHERE = True
 
-import os, tempfile
+import os, sys, tempfile
 from datetime import datetime
+
+# Local dependencies support a linked development checkout; installed Blender
+# extensions receive their dependencies through the manifest's wheel list.
+_local_deps = os.path.join(os.path.dirname(__file__), '.deps', sys.implementation.cache_tag)
+if os.path.isdir(_local_deps) and _local_deps not in sys.path:
+	sys.path.insert(0, _local_deps)
 
 def getAppData():
 	home = os.path.expanduser('~')
@@ -154,12 +160,8 @@ class BGIS_OT_logs(bpy.types.Operator):
 
 
 class VIEW3D_MT_menu_gis_import(bpy.types.Menu):
-	bl_label = "Import"
+	bl_label = "Other file formats"
 	def draw(self, context):
-		if IMPORT_SHP:
-			self.layout.operator("importgis.shapefile_batch_file_dialog", icon_value=icons_dict["shp"].icon_id, text='Shapefile / GeoJSON (.shp, .geojson, .json)')
-		if IMPORT_SHP:
-			self.layout.operator("importgis.geopackage_select", text="GeoPackage (.gpkg)", icon_value=icons_dict["shp"].icon_id)
 		if IMPORT_GEORASTER:
 			self.layout.operator("importgis.georaster", icon_value=icons_dict["raster"].icon_id, text="Georeferenced raster (.tif .jpg .jp2 .png)")
 		if IMPORT_OSM:
@@ -174,7 +176,7 @@ class VIEW3D_MT_menu_gis_export(bpy.types.Menu):
 			self.layout.operator('exportgis.shapefile', text="Shapefile (.shp)", icon_value=icons_dict["shp"].icon_id)
 
 class VIEW3D_MT_menu_gis_webgeodata(bpy.types.Menu):
-	bl_label = "Web geodata"
+	bl_label = "Online maps & data"
 	def draw(self, context):
 		if BASEMAPS:
 			self.layout.operator("view3d.map_start", icon_value=icons_dict["layers"].icon_id)
@@ -220,12 +222,15 @@ class VIEW3D_MT_menu_gis(bpy.types.Menu):
 	# Set the menu operators and draw functions
 	def draw(self, context):
 		layout = self.layout
-		layout.operator("bgis.pref_show", icon='PREFERENCES')
+		if IMPORT_SHP:
+			layout.operator('importgis.shapefile_batch_file_dialog', text='Import Shapefile / GeoJSON', icon='IMPORT')
+			layout.operator('importgis.geopackage_select', text='Import GeoPackage', icon='IMPORT')
+		layout.menu('VIEW3D_MT_menu_gis_import', icon='FILE_FOLDER')
 		layout.separator()
 		layout.menu('VIEW3D_MT_menu_gis_webgeodata', icon="URL")
-		layout.menu('VIEW3D_MT_menu_gis_import', icon='IMPORT')
 		layout.menu('VIEW3D_MT_menu_gis_export', icon='EXPORT')
 		layout.separator()
+		layout.operator("bgis.pref_show", icon='PREFERENCES')
 		layout.operator("bgis.logs", icon='TEXT')
 
 menus = [
@@ -242,7 +247,9 @@ VIEW3D_MT_menu_gis_nodes
 
 def add_gis_menu(self, context):
 	if context.mode == 'OBJECT':
-		self.layout.menu('VIEW3D_MT_menu_gis')
+		row = self.layout.row(align=True)
+		row.ui_units_x = 4
+		row.menu('VIEW3D_MT_menu_gis', icon_value=icons_dict['gis2bim'].icon_id)
 
 
 def register():

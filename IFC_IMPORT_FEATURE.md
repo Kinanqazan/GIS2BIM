@@ -11,9 +11,7 @@ This feature adds automatic IFC class assignment, Property Set (Pset) mapping, a
    - In the import dialog, enable **"Create IFC elements"**
 
 2. **Configure IFC Properties**
-   - **IFC Class**: Enter the IFC class name (e.g., `IfcBuilding`, `IfcSite`, `IfcBuildingElementProxy`)
-   - **IFC Predefined Type** (optional): Enter the predefined type if applicable
-   - **IFC User Defined Type** (optional): Enter a user-defined type if needed
+   - **IFC Class**: Select a class from the active project's IFC schema (e.g., `IfcBuilding`, `IfcSite`, or `IfcBuildingElementProxy`).
 
 3. **Random Coloring by Field (Optional)**
    - Check the **"Random color by field"** checkbox to enable random coloring
@@ -118,6 +116,6 @@ The IFC assignment is implemented in `operators/io_import_shp.py` using:
 
 ## Georeferencing and placement
 
-The georeferenced IFC workflow requires an active IFC4 project and a `.prj` file for each shapefile. PROJ `projinfo` inspects source CRS definitions; coordinate conversion currently uses QGIS Python with pyproj on Windows. Verify uncertain source matches in QGIS and confirm conversions in the import dialog. The IFC target must be projected and use metres.
+The georeferenced IFC workflow requires an active IFC4 project and a `.prj` file for each shapefile. GIS2BIM uses the bundled pyproj library to inspect coordinate systems and convert coordinates without QGIS. Verify uncertain source matches and confirm conversions in the import dialog. The IFC target must be projected and use metres. Install the extension package to receive its bundled dependencies.
 
 Choose **IFC map conversion** to store the projected CRS and offset in the IFC, or **Direct Site placement** to put projected coordinates in the Site placement without an IFC map conversion or projected CRS declaration. The choice and origin persist for subsequent imports in the same Blender scene. For Direct Site placement, save and reopen the Blender scene as well as the IFC; reopening only the IFC in a fresh scene does not restore the placement state. Use a fresh project to change modes. Save through Bonsai and verify a known point in the exported IFC. Vertical datums are not transformed. For GIS-only use, disable **Create IFC elements**.

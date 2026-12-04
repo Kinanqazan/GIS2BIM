@@ -1,0 +1,33 @@
+schema_version = "1.0.0"
+id = "gis2bim"
+version = "1.0.0"
+name = "GIS2BIM"
+tagline = "Import GIS data into BIM workflows"
+maintainer = "Kinanqazan"
+type = "add-on"
+website = "https://github.com/Kinanqazan/GIS2BIM"
+tags = ["Import-Export", "3D View"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+wheels = [
+  "./wheels/certifi-2026.11.20-py3-none-any.whl",
+  "./wheels/pyproj-3.7.2-cp311-cp311-win_amd64.whl",
+  "./wheels/pyproj-3.7.2-cp311-cp311-manylinux_2_28_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp311-cp311-macosx_13_0_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp311-cp311-macosx_14_0_arm64.whl",
+  "./wheels/pyproj-3.7.2-cp312-cp312-win_amd64.whl",
+  "./wheels/pyproj-3.7.2-cp312-cp312-manylinux_2_28_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp312-cp312-macosx_13_0_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp312-cp312-macosx_14_0_arm64.whl",
+  "./wheels/pyproj-3.7.2-cp313-cp313-win_amd64.whl",
+  "./wheels/pyproj-3.7.2-cp313-cp313-manylinux_2_28_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp313-cp313-macosx_13_0_x86_64.whl",
+  "./wheels/pyproj-3.7.2-cp313-cp313-macosx_14_0_arm64.whl",
+]
+
+[permissions]
+files = "Import GIS data, export files, and store map cache and logs"
+network = "Access online maps, elevation and coordinate services"
+
+[build]
+paths_exclude_pattern = ["/.git/", "/.gitignore", "/.deps/", "/tests/", "/dist/", "/README.md", "/issue_template.md", "/IFC_IMPORT_FEATURE.md", "__pycache__/", "*.pyc", "*.zip"]

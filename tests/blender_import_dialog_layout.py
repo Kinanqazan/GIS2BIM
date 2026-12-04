@@ -34,11 +34,12 @@ def render(extrude, point, gap, source, color, gpkg):
 
 events=render(True,True,True,'__MANUAL__','QGIS',True)
 props={name:path for kind,name,path,kw in events if kind=='prop'}
+assert 'ifcClass' in props and 'ifcPredefinedType' not in props and 'ifcUserDefinedType' not in props
 assert all(name in props for name in ('pointMarkers','pointMarkerDiameter','extrusionChoice','manualExtrusion','extrusionAxis','useVerticalGap','verticalGap','colorSource'))
 assert props['pointMarkers'][:2] == props['extrusionChoice'][:2] == props['useVerticalGap'][:2]
 assert 'fieldColorName' not in props and 'psetName' not in props
 labels=[name for kind,name,path,kw in events if kind=='label']
-assert labels == ['Geometry','Objects and appearance'], labels
+assert labels == ['Geometry','Objects and appearance','GeoPackage layers','0 of 0 layers selected'], labels
 events=render(True,False,False,'HEIGHT','RANDOM',False)
 names=[name for kind,name,path,kw in events if kind=='prop']
 assert 'extrusionChoice' in names and 'manualExtrusion' not in names and 'fieldColorName' in names and 'psetName' in names
@@ -54,10 +55,20 @@ op=SimpleNamespace(layout=layout, vertsElevSource='MANUAL', useVerticalGap=False
     separateObjects=True, useFieldName=False, useRandomColor=False, assignIFC=True,
     georefIFC=True, crsPreview='', perLayerSettings=True, layerSettings=[item])
 m._batch_files=[item.filepath]
+op.perLayerSettings=False
+with patch.object(m,'GeoScene'), patch.object(m,'_draw_ifc_crs'), patch.object(m,'_draw_crs_preview'):
+    m.IMPORTGIS_OT_shapefile_batch_props_dialog.draw(op,SimpleNamespace(scene=bpy.context.scene))
+assert not any(kind == 'prop' and name == 'enabled' for kind,name,path,kw in layout.events)
+assert not any(kind == 'label' and name == 'Autobahn1' for kind,name,path,kw in layout.events)
+assert any(kind == 'label' and name == '1 of 1 layers selected' for kind,name,path,kw in layout.events)
+layout=Layout()
+op.layout=layout
+op.perLayerSettings=True
 with patch.object(m,'GeoScene'), patch.object(m,'_draw_ifc_crs'), patch.object(m,'_draw_crs_preview'):
     m.IMPORTGIS_OT_shapefile_batch_props_dialog.draw(op,SimpleNamespace(scene=bpy.context.scene))
 props=[name for kind,name,path,kw in layout.events if kind=='prop']
-assert 'perLayerSettings' in props and 'showOverrides' in props and 'ifcClass' in props
+assert 'perLayerSettings' in props and 'enabled' in props and 'showOverrides' in props and 'ifcClass' in props
+assert 'ifcPredefinedType' not in props and 'ifcUserDefinedType' not in props
 assert 'overrideIfc' not in props and 'overrideMarkerDiameter' not in props
 item.showOverrides=True
 item.overrideMarkerDiameter=True

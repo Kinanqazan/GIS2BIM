@@ -8,9 +8,18 @@ import sys
 
 
 def main(request):
+	from pyproj import network
+	was_enabled = network.is_network_enabled()
+	try:
+		network.set_network_enabled(False)
+		return _transform(request)
+	finally:
+		network.set_network_enabled(was_enabled)
+
+
+def _transform(request):
 	from pyproj import CRS, network
 	from pyproj.transformer import TransformerGroup
-	network.set_network_enabled(False)
 	source = CRS.from_user_input(request['source'])
 	target = CRS.from_user_input(request['target'])
 	if source.is_compound:
