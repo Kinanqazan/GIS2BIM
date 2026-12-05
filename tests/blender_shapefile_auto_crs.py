@@ -37,4 +37,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert operator.suggestedCRS == 'EPSG:25832'
         target, sources = mod._ifc_crs_plan(operator, [str(shp)], bpy.context.scene)
         assert target == 'EPSG:25832' and sources[str(shp)] == target
+        operator.overrideTarget = True
+        operator.targetCRS = 'EPSG:32632'
+        target, sources = mod._ifc_crs_plan(operator, [str(shp)], bpy.context.scene)
+        assert target == 'EPSG:32632' and sources[str(shp)] == 'EPSG:25832'
 print('SHAPEFILE_AUTO_CRS_OK')

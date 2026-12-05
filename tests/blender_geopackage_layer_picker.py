@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as folder:
     with patch.object(module, '_init_crs_dialog'), patch.object(module, '_init_extrusion_choice'):
         assert module.IMPORTGIS_OT_shapefile_batch_props_dialog.invoke(dialog, context, None) == {'RUNNING_MODAL'}
     assert len(dialog.layerSettings) == 1 and dialog.layerSettings[0].enabled
+    assert dialog.pointMarkers is True and dialog.layerSettings[0].pointMarkers is True
     crs_dialog = SimpleNamespace(suggestedCRS='', projectCRS='', targetCRS='', crsPreview='', crsMatches='')
     with patch.object(module, '_get_bonsai_tool', return_value=None):
         module._init_crs_dialog(crs_dialog, module._batch_files, bpy.context.scene)
@@ -70,4 +71,21 @@ with tempfile.TemporaryDirectory() as folder:
     assert module._selected_ifc_crs(crs_dialog) == ''
     dialog.layerSettings[0].enabled = True
     assert module._selected_layer_files(module._batch_files, dialog.layerSettings) == module._batch_files
+    geoscene = importlib.import_module(root.name + '.geoscene').GeoScene()
+    geoscene.crs = 'EPSG:4326'
+    geoscene.setOriginPrj(0, 0, synch=False)
+    result = bpy.ops.importgis.shapefile_batch_props_dialog(
+        'EXEC_DEFAULT', assignIFC=False, separateObjects=True, perLayerSettings=False,
+        layerSettings=[{'name': 'geometry1', 'filepath': module._batch_files[0], 'enabled': True,
+            'showOverrides': False, 'overrideIfc': False, 'overrideName': False,
+            'overrideExtrusion': True, 'overrideMarkers': False, 'overrideMarkerDiameter': False,
+            'overrideColor': False, 'ifcClass': 'IfcBuildingElementProxy', 'ifcPredefinedType': '',
+            'ifcUserDefinedType': '', 'nameField': '__DEFAULT__', 'extrusionMode': 'MANUAL',
+            'extrusionField': 'id', 'manualExtrusion': 2.0, 'extrusionAxis': 'Z',
+            'pointMarkers': False, 'pointMarkerDiameter': 1.0, 'colorMode': 'NONE', 'colorField': 'id'}],
+        vertsElevSource='MANUAL', useVerticalGap=False, useRandomColor=False, useFieldExtrude=False)
+    assert result == {'FINISHED'}, result
+    obj = bpy.context.active_object
+    heights = [vertex.co.z for vertex in obj.data.vertices]
+    assert abs(max(heights) - min(heights) - 2) < 1e-5, heights
 print('GEOPACKAGE_LAYER_PICKER_OK')

@@ -373,13 +373,33 @@ def _crs_preview(filepaths, inspection=None):
 	return json.dumps(lines)
 
 
-def _draw_crs_preview(layout, preview):
+def _draw_crs_preview(layout, preview, operator):
 	if not preview:
 		return
 	box = layout.box()
-	box.label(text='Source CRS information (review before import):')
-	for line in json.loads(preview):
-		box.label(text=line)
+	lines = json.loads(preview)
+	matches = json.loads(operator.crsMatches or '[]')
+	box.label(text='Coordinates')
+	_draw_source_crs(box, matches, lines, operator)
+
+
+def _draw_source_crs(box, matches, lines, operator):
+	sources = list(dict.fromkeys(source for source, _ in matches))
+	unavailable = any('CRS unavailable' in line for line in lines)
+	uncertain = any(confidence < 100 for _, confidence in matches)
+	if sources:
+		box.label(text='Source: ' + ', '.join(sources))
+	elif lines:
+		box.label(text='Source CRS could not be identified.', icon='ERROR')
+	if unavailable:
+		box.label(text='Source CRS unavailable for some data; see logs.', icon='ERROR')
+	if lines and (not matches or uncertain or unavailable or len(sources) > 1):
+		box.prop(operator, 'showCRSDetails', text='Coordinate details',
+			icon='TRIA_DOWN' if operator.showCRSDetails else 'TRIA_RIGHT', emboss=False)
+		if operator.showCRSDetails:
+			for line in lines:
+				if not line.endswith(' file(s)'):
+					box.label(text=line)
 
 
 _DIRECT_PLACEMENT_KEY = 'bgis_direct_site_placement'
@@ -400,22 +420,21 @@ def _draw_geometry_options(operator, layout, vertical_gap=False, per_layer=False
 	elif operator.vertsElevSource == 'MANUAL':
 		box.prop(operator, 'manualElevation')
 
-	row = box.row(align=False)
 	if not per_layer:
-		points = row.column(align=True)
+		split = box.row(align=True).split(factor=0.16, align=True)
+		split.label(text='Extrusion')
+		extrusion = split.row(align=True)
+		extrusion.prop(operator, 'extrusionChoice', text='')
+		if operator.extrusionChoice != '__NONE__':
+			extrusion.prop(operator, 'extrusionAxis', text='')
+		if operator.extrusionChoice == '__MANUAL__':
+			extrusion.prop(operator, 'manualExtrusion', text='Distance')
+		points = box.row(align=True)
 		points.prop(operator, 'pointMarkers', text='3D point markers')
 		if operator.pointMarkers:
 			points.prop(operator, 'pointMarkerDiameter', text='Diameter')
-		extrusion = row.column(align=True)
-		extrusion_row = extrusion.row(align=True)
-		extrusion_row.prop(operator, 'extrusionChoice', text='Extrusion')
-		if operator.extrusionChoice != '__NONE__':
-			extrusion_row.prop(operator, 'extrusionAxis', text='Axis')
-		if operator.extrusionChoice != '__NONE__':
-			if operator.extrusionChoice == '__MANUAL__':
-				extrusion.prop(operator, 'manualExtrusion', text='Distance')
 	if vertical_gap:
-		gap = row.column(align=True)
+		gap = box.row(align=True)
 		gap.prop(operator, 'useVerticalGap', text='Vertical gap')
 		if operator.useVerticalGap:
 			gap.prop(operator, 'verticalGap', text='Gap')
@@ -535,6 +554,9 @@ def _init_crs_dialog(operator, files, scene):
 
 def _draw_ifc_crs(operator):
 	box = operator.layout.box()
+	box.label(text='Coordinates')
+	matches = json.loads(operator.crsMatches or '[]')
+	_draw_source_crs(box, matches, json.loads(operator.crsPreview or '[]'), operator)
 	if operator.projectCRS:
 		label = 'Direct Site placement' if operator.placementMode == 'DIRECT' else 'IFC map conversion'
 		box.label(text='Project placement: ' + label)
@@ -542,7 +564,6 @@ def _draw_ifc_crs(operator):
 		box.prop(operator, 'placementMode')
 	if operator.placementMode == 'DIRECT':
 		box.label(text='Writes Site coordinates without an IFC map conversion.', icon='INFO')
-	matches = json.loads(operator.crsMatches or '[]')
 	uncertain = any(confidence < 100 for _, confidence in matches)
 	suggestion = _suggested_ifc_crs(operator)
 	if operator.projectCRS:
@@ -556,18 +577,9 @@ def _draw_ifc_crs(operator):
 	else:
 		box.label(text='Select layers in one area or enter the projected IFC target CRS.')
 		box.prop(operator, 'targetCRS')
-	target = _selected_ifc_crs(operator)
-	reproject = bool(target) and any(source != target for source, _ in matches)
 	if uncertain:
 		box.label(text='Check the suggested source CRS in QGIS before confirming.', icon='INFO')
-	if reproject:
-		box.label(text='Layers will be converted to the IFC target CRS.', icon='INFO')
-	if uncertain and reproject:
-		box.prop(operator, 'confirmCRS', text='Confirm source CRS and coordinate conversion')
-	elif uncertain:
 		box.prop(operator, 'confirmCRS')
-	elif reproject:
-		box.prop(operator, 'confirmCRS', text='Confirm IFC target CRS and coordinate conversion')
 
 
 def _selected_ifc_crs(operator):
@@ -613,10 +625,8 @@ def _ifc_crs_plan(operator, files, scene):
 		if not matches or (len(matches) > 1 and matches[0][1] <= matches[1][1]):
 			raise CRSInspectionError('Ambiguous source CRS. In QGIS, verify and re-export: ' + os.path.basename(group['files'][0]))
 		source, confidence = matches[0]
-		if (confidence < 100 or source != target) and not operator.confirmCRS:
-			reason = ('Verify the suggested source CRS in QGIS' if confidence < 100
-				else 'Confirm conversion to the IFC target CRS')
-			raise CRSInspectionError(reason + ' before importing ' + os.path.basename(group['files'][0]))
+		if confidence < 100 and not operator.confirmCRS:
+			raise CRSInspectionError('Verify the suggested source CRS in QGIS before importing ' + os.path.basename(group['files'][0]))
 		operation = transform_coordinates(source, target)
 		log.info('%s to %s: %s (accuracy %s m)', source, target, operation['description'], operation['accuracy_metres'])
 		for path in group['files']:
@@ -813,6 +823,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 	overrideTarget: BoolProperty(name='Choose a different target CRS', options={'SKIP_SAVE'})
 	targetCRS: StringProperty(name='IFC target CRS', options={'SKIP_SAVE'})
 	confirmCRS: BoolProperty(name='I verified the source CRS in QGIS', options={'SKIP_SAVE'})
+	showCRSDetails: BoolProperty(name='Coordinate details', default=False, options={'SKIP_SAVE'})
 
 	#special function to auto redraw an operator popup called through invoke_props_dialog
 	def check(self, context):
@@ -874,7 +885,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 			default='GEOM')
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH',
 		description='Set the same base Z for all imported features, before any extrusion')
-	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True,
+	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True, options={'SKIP_SAVE'},
 		description='Represent each point as a solid sphere; point extrusion is ignored')
 	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
 		description='Diameter of the sphere centered on each source point')
@@ -1000,10 +1011,10 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 				ifc.prop(self, 'psetName')
 
 		geoscn = GeoScene()
-		_draw_crs_preview(layout, self.crsPreview)
 		if self.assignIFC and self.georefIFC:
 			_draw_ifc_crs(self)
 			return
+		_draw_crs_preview(layout, self.crsPreview, self)
 		if is_geojson(self.filepath):
 			georefManagerLayout(self, context)
 			return
@@ -1031,7 +1042,7 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 	def invoke(self, context, event):
 		_init_extrusion_choice(self, context)
 		_init_crs_dialog(self, [self.filepath], context.scene)
-		return context.window_manager.invoke_props_dialog(self, width=760)
+		return context.window_manager.invoke_props_dialog(self, width=620)
 
 	def execute(self, context):
 
@@ -1916,6 +1927,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 	overrideTarget: BoolProperty(name='Choose a different target CRS', options={'SKIP_SAVE'})
 	targetCRS: StringProperty(name='IFC target CRS', options={'SKIP_SAVE'})
 	confirmCRS: BoolProperty(name='I verified the source CRS in QGIS', options={'SKIP_SAVE'})
+	showCRSDetails: BoolProperty(name='Coordinate details', default=False, options={'SKIP_SAVE'})
 	perLayerSettings: BoolProperty(name='Layer overrides', default=False, options={'SKIP_SAVE'})
 	layerSettings: bpy.props.CollectionProperty(type=IMPORTGIS_PG_layer_settings, options={'SKIP_SAVE'})
 	includeGeoPackageFid: BoolProperty(name='Include GeoPackage fid in IFC', default=False)
@@ -1970,7 +1982,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			default='GEOM')
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH',
 		description='Set the same base Z for all imported features, before any extrusion')
-	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True,
+	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=True, options={'SKIP_SAVE'},
 		description='Represent each point as a solid sphere; point extrusion is ignored')
 	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
 		description='Diameter of the sphere centered on each source point')
@@ -2064,12 +2076,11 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 
 		if geopackage:
 			layers = layout.box()
-			layers.label(text='GeoPackage layers')
-			layers.prop(self, 'perLayerSettings', text='Layer overrides',
+			header = layers.row(align=True)
+			header.prop(self, 'perLayerSettings', text='GeoPackage layers',
 				icon='TRIA_DOWN' if self.perLayerSettings else 'TRIA_RIGHT', emboss=False)
-			if not self.perLayerSettings:
-				layers.label(text='%d of %d layers selected' % (
-					sum(1 for item in self.layerSettings if item.enabled), len(self.layerSettings)))
+			header.label(text='%d / %d selected' % (
+				sum(1 for item in self.layerSettings if item.enabled), len(self.layerSettings)))
 			for item in self.layerSettings if self.perLayerSettings else ():
 				row = layers.row(align=True)
 				row.prop(item, 'enabled', text='')
@@ -2096,7 +2107,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 						elif item.extrusionMode == 'FIELD':
 							row.prop(item, 'extrusionField', text='')
 						if item.extrusionMode != 'NONE':
-							row.prop(item, 'extrusionAxis')
+							row.prop(item, 'extrusionAxis', text='')
 					box.prop(item, 'overrideMarkers')
 					if item.overrideMarkers:
 						box.prop(item, 'pointMarkers')
@@ -2114,10 +2125,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					row.label(text=split_layer(item.filepath)[1])
 
 		geoscn = GeoScene()
-		_draw_crs_preview(layout, self.crsPreview)
 		if self.assignIFC and self.georefIFC:
 			_draw_ifc_crs(self)
 			return
+		_draw_crs_preview(layout, self.crsPreview, self)
 		if _batch_files and all(is_geojson(path) or is_geopackage(path) for path in _batch_files):
 			georefManagerLayout(self, context)
 			return
@@ -2141,6 +2152,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		if _batch_files and all(is_geopackage(path) for path in _batch_files):
 			# Preserve individual feature attributes and make point layers visible.
 			self.separateObjects = True
+			self.pointMarkers = True
 			self.layerSettings.clear()
 			self.perLayerSettings = False
 			try:
@@ -2150,19 +2162,17 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					item.ifcClass = self.ifcClass
 					item.pointMarkers = self.pointMarkers
 					item.pointMarkerDiameter = self.pointMarkerDiameter
-				self.pointMarkers = any(geopackage_layer_metadata(path)['geometry_type'] in
-					('POINT', 'MULTIPOINT', 'GEOMETRY') for path in _batch_files)
 			except Exception as exc:
 				self.layerSettings.clear()
 				self.report({'ERROR'}, 'Cannot inspect GeoPackage layers: %s' % exc)
 				return {'CANCELLED'}
 		_init_extrusion_choice(self, context)
 		_init_crs_dialog(self, _batch_files, context.scene)
-		return context.window_manager.invoke_props_dialog(self, width=760)
+		return context.window_manager.invoke_props_dialog(self, width=620)
 
 	def execute(self, context):
 		global _batch_files
-		per_layer = self.perLayerSettings and bool(self.layerSettings)
+		per_layer = bool(self.layerSettings)
 		layer_configs = {item.filepath: item for item in self.layerSettings if item.enabled}
 		selected_files = _selected_layer_files(_batch_files, self.layerSettings)
 		if not selected_files:
