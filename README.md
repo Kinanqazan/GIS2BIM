@@ -6,16 +6,17 @@ Bring GIS data into Blender and create IFC elements for BIM workflows with [Bons
 
 ## Features
 
-- Import Shapefiles, GeoJSON, GeoPackage layers, raster images, OpenStreetMap XML, and ASCII Grid files.
-- Create IFC elements with GIS attributes, and adjust their class, elevation, and extrusion.
-- Apply random colors or compatible QGIS styles saved in a GeoPackage.
-- Access online maps and data, and export Shapefiles.
+- **GIS import:** Shapefiles, GeoJSON, GeoPackage layers, raster images, OpenStreetMap XML, and ASCII Grid files.
+- **IFC assignment:** Choose an IFC class and transfer GIS attributes to IFC property sets.
+- **Geometry:** Adjust elevation, extrusion, and point markers.
+- **Coloring:** Apply random colors or compatible QGIS styles saved in a GeoPackage.
+- **Maps and export:** Access online maps and data, and export Shapefiles.
 
 GIS2BIM reads source coordinate systems when available. Depending on the data and IFC project, you may need to review or choose a projected target CRS.
 
 ## Installation
 
-1. [Download GIS2BIM](https://github.com/Kinanqazan/GIS2BIM/archive/refs/heads/main.zip).
+1. [Download GIS2BIM](https://github.com/Kinanqazan/GIS2BIM/releases/download/latest-build/GIS2BIM.zip).
 2. In Blender, open **Edit → Preferences → Get Extensions**, choose **Install from Disk**, and select the ZIP.
 3. Enable **GIS2BIM** and open its menu in the 3D Viewport.
 

@@ -30,4 +30,4 @@ files = "Import GIS data, export files, and store map cache and logs"
 network = "Access online maps, elevation and coordinate services"
 
 [build]
-paths_exclude_pattern = ["/.git/", "/.gitignore", "/.deps/", "/tests/", "/dist/", "/README.md", "/issue_template.md", "/IFC_IMPORT_FEATURE.md", "__pycache__/", "*.pyc", "*.zip"]
+paths_exclude_pattern = ["/.git/", "/.github/", "/.gitignore", "/.deps/", "/tests/", "/dist/", "/README.md", "/issue_template.md", "/IFC_IMPORT_FEATURE.md", "__pycache__/", "*.pyc", "*.zip"]

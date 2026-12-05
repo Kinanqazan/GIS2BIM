@@ -39,7 +39,8 @@ assert 'ifcClass' in props and 'ifcPredefinedType' not in props and 'ifcUserDefi
 assert all(name in props for name in ('pointMarkers','pointMarkerDiameter','extrusionChoice','manualExtrusion','extrusionAxis','useVerticalGap','verticalGap','colorSource'))
 assert props['pointMarkers'][:1] == props['extrusionChoice'][:1] == props['useVerticalGap'][:1]
 assert props['pointMarkers'] != props['extrusionChoice'] != props['useVerticalGap']
-assert props['manualExtrusion'] == props['extrusionChoice'] == props['extrusionAxis']
+assert props['manualExtrusion'] == props['extrusionAxis']
+assert props['extrusionAxis'][:-1] == props['extrusionChoice']
 assert not next(kw for kind,name,path,kw in events if kind=='prop' and name=='extrusionAxis').get('expand', False)
 assert 'fieldColorName' not in props and 'psetName' not in props
 labels=[name for kind,name,path,kw in events if kind=='label']

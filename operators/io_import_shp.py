@@ -423,12 +423,17 @@ def _draw_geometry_options(operator, layout, vertical_gap=False, per_layer=False
 	if not per_layer:
 		split = box.row(align=True).split(factor=0.16, align=True)
 		split.label(text='Extrusion')
-		extrusion = split.row(align=True)
-		extrusion.prop(operator, 'extrusionChoice', text='')
-		if operator.extrusionChoice != '__NONE__':
-			extrusion.prop(operator, 'extrusionAxis', text='')
-		if operator.extrusionChoice == '__MANUAL__':
-			extrusion.prop(operator, 'manualExtrusion', text='Distance')
+		if operator.extrusionChoice == '__NONE__':
+			split.prop(operator, 'extrusionChoice', text='')
+		else:
+			extrusion = split.split(factor=0.32 if operator.extrusionChoice == '__MANUAL__' else 0.68, align=True)
+			extrusion.prop(operator, 'extrusionChoice', text='')
+			if operator.extrusionChoice == '__MANUAL__':
+				axis = extrusion.split(factor=0.24, align=True)
+				axis.prop(operator, 'extrusionAxis', text='')
+				axis.prop(operator, 'manualExtrusion', text='Distance')
+			else:
+				extrusion.prop(operator, 'extrusionAxis', text='')
 		points = box.row(align=True)
 		points.prop(operator, 'pointMarkers', text='3D point markers')
 		if operator.pointMarkers:

@@ -1,0 +1,32 @@
+name: Update downloadable add-on
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: latest-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Blender
+        run: |
+          curl --fail --location --retry 3 -o blender.tar.xz https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz
+          tar -xf blender.tar.xz -C "$RUNNER_TEMP"
+          rm blender.tar.xz
+      - name: Build extension
+        run: '"$RUNNER_TEMP/blender-4.3.2-linux-x64/blender" --background --command extension build --source-dir . --output-filepath "$RUNNER_TEMP/GIS2BIM.zip"'
+      - name: Update download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest-build >/dev/null 2>&1 || gh release create latest-build --target "$GITHUB_SHA" --title "Latest build" --notes "Automatically built from the main branch." --prerelease
+          gh release upload latest-build "$RUNNER_TEMP/GIS2BIM.zip" --clobber
