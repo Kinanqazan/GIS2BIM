@@ -69,9 +69,13 @@ def layer_metadata(reference):
 
 
 def _wkb(data, offset):
+    if data[offset] not in (0, 1):
+        raise ValueError('Invalid GeoPackage WKB byte order')
     endian = '<' if data[offset] == 1 else '>'
     kind = struct.unpack_from(endian + 'I', data, offset + 1)[0]
     offset += 5
+    if kind // 1000 in (2, 3):
+        raise ValueError('Measured (M) coordinates are not yet supported without losing their measure values')
     dimensions = 2 + (kind // 1000 in (1, 3)) + (kind // 1000 in (2, 3))
     has_z = kind // 1000 in (1, 3)
     kind %= 1000
@@ -239,7 +243,7 @@ class GeoPackageReader(GeoJSONReader):
                     if geom is None:
                         continue
                     shape = _shape(linearize_curves(geom))
-                except (ValueError, KeyError, TypeError, struct.error) as exc:
+                except (ValueError, KeyError, TypeError, IndexError, OverflowError, struct.error) as exc:
                     raise ValueError('GeoPackage layer %s: %s' % (layer, exc)) from exc
                 self.records.append((shape, row))
                 self.shape_types.update(shape.part_types or [shape.shapeType])

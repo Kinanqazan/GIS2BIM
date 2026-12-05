@@ -1,5 +1,6 @@
 """Round-trip polygon-hole and curved-line features through a temporary IFC."""
 import os
+import math
 import pathlib
 import sqlite3
 import struct
@@ -51,7 +52,7 @@ with tempfile.TemporaryDirectory() as folder:
         db.executescript('''
             CREATE TABLE gpkg_geometry_columns (table_name TEXT, column_name TEXT, srs_id INTEGER, geometry_type_name TEXT);
             CREATE TABLE gpkg_spatial_ref_sys (srs_id INTEGER, organization TEXT, organization_coordsys_id INTEGER);
-            CREATE TABLE parcels (name TEXT, geom BLOB);
+            CREATE TABLE parcels (name TEXT, payload BLOB, geom BLOB);
             CREATE TABLE roads (name TEXT, geom BLOB);
             CREATE TABLE mixed (name TEXT, geom BLOB);
             INSERT INTO gpkg_geometry_columns VALUES ('parcels', 'geom', 3857, 'POLYGON');
@@ -59,21 +60,41 @@ with tempfile.TemporaryDirectory() as folder:
             INSERT INTO gpkg_geometry_columns VALUES ('mixed', 'geom', 3857, 'GEOMETRY');
             INSERT INTO gpkg_spatial_ref_sys VALUES (3857, 'EPSG', 3857);
         ''')
-        db.execute('INSERT INTO parcels VALUES (?, ?)', ('parcel', header + polygon))
+        db.execute('INSERT INTO parcels VALUES (?, ?, ?)', ('parcel', bytes([0, 255]), header + polygon))
         db.execute('INSERT INTO roads VALUES (?, ?)', ('road', header + arc))
         db.execute('INSERT INTO mixed VALUES (?, ?)', ('mixed', header + mixed))
         db.commit()
-    for layer, height in (('parcels', 5), ('roads', 0), ('mixed', 0)):
+    for layer, height in (('parcels', 5), ('roads', 0)):
         result = bpy.ops.importgis.shapefile('EXEC_DEFAULT', filepath=path+'|layer='+layer,
             shpCRS='EPSG:3857', separateObjects=True, ifcClass='IfcBuildingElementProxy', manualExtrusion=height)
         assert result == {'FINISHED'}, (layer, result)
     model = tool.Ifc.get()
     elements = model.by_type('IfcBuildingElementProxy')
-    assert len(elements) == 3, len(elements)
+    assert len(elements) == 2, len(elements)
     for element in elements:
         assert element.Representation, element.Name
         psets = ifcopenshell.util.element.get_psets(element)
-        assert psets['Pset_GIS_Attributes']['name'] in ('parcel', 'road', 'mixed'), psets
+        assert psets['Pset_GIS_Attributes']['name'] in ('parcel', 'road'), psets
+    objects_before = len(bpy.data.objects)
+    try:
+        bpy.ops.importgis.shapefile('EXEC_DEFAULT', filepath=path+'|layer=mixed',
+            shpCRS='EPSG:3857', separateObjects=True, ifcClass='IfcBuildingElementProxy')
+    except RuntimeError as exc:
+        assert 'IFC import of mixed geometry is not yet supported' in str(exc)
+    else:
+        raise AssertionError('Mixed IFC geometry should be rejected before importing')
+    assert len(bpy.data.objects) == objects_before
+    assert len(model.by_type('IfcBuildingElementProxy')) == 2
+    before = set(bpy.data.objects)
+    result = bpy.ops.importgis.shapefile('EXEC_DEFAULT', filepath=path+'|layer=mixed',
+        shpCRS='EPSG:3857', separateObjects=True, ifcClass='')
+    assert result == {'FINISHED'}, result
+    new_objects = set(bpy.data.objects) - before
+    assert len(new_objects) == 1
+    mesh = new_objects.pop().data
+    assert mesh.polygons and any(edge.is_loose for edge in mesh.edges)
+    connected = {index for edge in mesh.edges for index in edge.vertices}
+    assert any(vertex.index not in connected for vertex in mesh.vertices)
     reopened = ifcopenshell.file.from_string(model.to_string())
     settings = ifcopenshell.geom.settings()
     settings.set('dimensionality', ifcopenshell.ifcopenshell_wrapper.CURVES_SURFACES_AND_SOLIDS)
@@ -85,15 +106,12 @@ with tempfile.TemporaryDirectory() as folder:
         if name == 'parcel':
             volume = ifcopenshell.util.shape.get_volume(geometry.geometry)
             assert abs(volume - 480) < 1e-4, volume
-        elif name == 'road':
+            assert ifcopenshell.util.element.get_psets(element)['Pset_GIS_Attributes']['payload'] == 'base64:AP8='
+        else:
             xyz = geometry.geometry.verts
             xs, ys = xyz[0::3], xyz[1::3]
             assert abs(min(xs) - 20) < 1e-4 and abs(max(xs) - 30) < 1e-4, (min(xs), max(xs))
             assert abs(max(ys) - 5) < 1e-4, max(ys)
-        else:
-            xyz = geometry.geometry.verts
-            xs = xyz[0::3]
-            print('MIXED_IFC_DEBUG', element.Representation, min(xs), max(xs), len(geometry.geometry.edges), len(geometry.geometry.faces))
-            assert max(xs) >= 44.99, ('Mixed feature lost its point/line geometry', max(xs))
-            assert geometry.geometry.faces, 'Mixed feature lost its polygon'
+            assert len(xs) >= 180
+            assert max(abs(math.hypot(x-25, y)-5) for x, y in zip(xs, ys)) < 1e-3
 print('GEOPACKAGE_IFC_GEOMETRY_OK')

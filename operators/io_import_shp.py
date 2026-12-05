@@ -4,6 +4,7 @@ import json
 import re
 import random
 import hashlib
+import base64
 import zlib
 from functools import lru_cache
 import bpy
@@ -105,7 +106,8 @@ def _prepare_pset_properties(properties):
 	pset_props = {}
 	for key, value in properties.items():
 		if isinstance(value, bytes):
-			value = value.decode('utf-8', errors='replace').strip()
+			# IFC properties cannot store arbitrary binary values; keep them reversible.
+			value = 'base64:' + base64.b64encode(value).decode('ascii')
 		elif value is not None and not isinstance(value, (str, int, float)):
 			value = str(value)
 		pset_props[key] = value
@@ -323,6 +325,19 @@ def _validate_shapefile_text(path):
 	except UnicodeDecodeError as exc:
 		raise ValueError('Cannot read text in %s using %s. Check its .cpg encoding.'
 			% (os.path.basename(path), exc.encoding)) from exc
+
+
+def _validate_ifc_geometry(path, separate_objects=True):
+	"""Do not silently discard dimensions in a mixed IFC representation."""
+	if not (is_geojson(path) or is_geopackage(path)):
+		return
+	with _vector_reader(path) as reader:
+		if not separate_objects and len({kind % 10 for kind in reader.shape_types}) > 1:
+			raise ValueError('IFC import of mixed geometry requires Separate objects for ' + os.path.basename(split_layer(path)[0]))
+		for shape, _ in reader.records:
+			if shape.part_types and len({kind % 10 for kind in shape.part_types}) > 1:
+				raise ValueError('A feature in %s combines points, lines or surfaces; IFC import of mixed geometry is not yet supported.'
+					% os.path.basename(split_layer(path)[0]))
 
 
 def _vector_fields(reader):
@@ -1149,6 +1164,8 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 		try:
 			_validate_shapefile_text(self.filepath)
+			if self.ifcClass:
+				_validate_ifc_geometry(self.filepath, self.separateObjects)
 		except (ValueError, OSError) as exc:
 			self.report({'ERROR'}, str(exc))
 			return {'CANCELLED'}
@@ -1450,7 +1467,14 @@ class IMPORTGIS_OT_shapefile(Operator):
 					triangles = tessellate_polygon(rings)
 					if not triangles:
 						raise ValueError('Unable to build polygon with interior rings')
-					verts = [bm.verts.new(point) for ring in rings for point in ring]
+					def ring_area(ring):
+						return abs(sum(a.x*b.y - b.x*a.y for a, b in zip(ring, ring[1:] + ring[:1]))) / 2
+					expected_area = ring_area(rings[0]) - sum(ring_area(ring) for ring in rings[1:])
+					points = [point for ring in rings for point in ring]
+					triangle_area = sum(ring_area([points[index] for index in triangle]) for triangle in triangles)
+					if expected_area <= 0 or abs(triangle_area - expected_area) > max(1e-12, expected_area * 1e-5):
+						raise ValueError('Cannot preserve polygon holes: invalid or overlapping rings')
+					verts = [bm.verts.new(point) for point in points]
 					faces = []
 					for triangle in triangles:
 						face = bm.faces.new([verts[index] for index in triangle])
@@ -1623,7 +1647,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 				if self.ifcClass:
 					group_options = {'property_groups': shp.groups,
 						'include_geopackage_fid': self.includeGeoPackageFid} if is_geopackage(self.filepath) else {}
-					if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, properties=shapefile_props, sync_placement=bool(self.targetCRS), pset_name=self.psetName, **group_options):
+					if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, properties=shapefile_props, sync_placement=True, pset_name=self.psetName, **group_options):
 						ifc_failures += 1
 						break
 
@@ -1695,7 +1719,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 			# Assign IFC properties if enabled (no individual shapefile record for merged object)
 			if self.ifcClass:
-				if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, sync_placement=bool(self.targetCRS)):
+				if not assign_ifc_class_to_object(obj, self.ifcClass, self.ifcPredefinedType, self.ifcUserDefinedType, sync_placement=True):
 					ifc_failures += 1
 
 		#free the bmesh
@@ -2151,6 +2175,8 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			for path in selected_files:
 				if len(selected_files) > 1:
 					_validate_shapefile_text(path)
+				if self.assignIFC:
+					_validate_ifc_geometry(path, self.separateObjects)
 				item = layer_configs.get(path) if per_layer else None
 				options = _effective_layer_options(self, item, qgis_colors)
 				layer_options_by_path[path] = options

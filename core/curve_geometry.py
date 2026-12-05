@@ -8,12 +8,30 @@ def _arc_points(start, middle, end):
     ax, ay = start[:2]
     bx, by = middle[:2]
     cx, cy = end[:2]
-    determinant = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if abs(determinant) < 1e-14:
+    bx, by, cx, cy = bx-ax, by-ay, cx-ax, cy-ay
+    b2, c2 = bx*bx + by*by, cx*cx + cy*cy
+    if c2 == 0 and b2 > 0:
+        ux, uy = ax + bx/2, ay + by/2
+        radius = math.hypot(bx, by) / 2
+        angle = math.atan2(ay-uy, ax-ux)
+        points = []
+        for index in range(361):
+            if index == 0 or index == 360:
+                points.append(list(start))
+            elif index == 180:
+                points.append(list(middle))
+            else:
+                position = [ux + radius*math.cos(angle + math.radians(index)),
+                            uy + radius*math.sin(angle + math.radians(index))]
+                if len(start) > 2:
+                    position.append(start[2])
+                points.append(position)
+        return points
+    determinant = 2 * (bx*cy - by*cx)
+    if abs(determinant) <= 1e-14 * max(b2, c2):
         raise ValueError('Circular arc has collinear or repeated control points')
-    aa, bb, cc = ax*ax + ay*ay, bx*bx + by*by, cx*cx + cy*cy
-    ux = (aa*(by-cy) + bb*(cy-ay) + cc*(ay-by)) / determinant
-    uy = (aa*(cx-bx) + bb*(ax-cx) + cc*(bx-ax)) / determinant
+    ux = ax + (b2*cy - c2*by) / determinant
+    uy = ay + (bx*c2 - cx*b2) / determinant
     angles = [math.atan2(p[1]-uy, p[0]-ux) for p in (start, middle, end)]
     radius = math.hypot(ax-ux, ay-uy)
     orientation = 1 if determinant > 0 else -1
