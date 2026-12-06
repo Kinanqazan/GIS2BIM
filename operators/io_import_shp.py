@@ -35,6 +35,41 @@ from ..core.utils import perf_clock
 
 from .utils import adjust3Dview, getBBOX, DropToGround
 
+def _add_line_tube(bm, coordinates, diameter):
+	"""Build a capped six-sided tube, sharing rings between segments."""
+	points = []
+	for coordinate in coordinates:
+		point = Vector(coordinate)
+		if not points or (point - points[-1]).length_squared > 1e-20:
+			points.append(point)
+	if len(points) < 2:
+		return
+	directions = [(b - a).normalized() for a, b in zip(points, points[1:])]
+	tangents = [directions[0]]
+	for previous, following in zip(directions, directions[1:]):
+		tangent = previous + following
+		tangents.append(tangent.normalized() if tangent.length_squared > 1e-12 else following)
+	tangents.append(directions[-1])
+	reference = Vector((0, 0, 1)) if abs(tangents[0].z) < 0.9 else Vector((0, 1, 0))
+	normal = tangents[0].cross(reference).normalized()
+	rings = []
+	for index, (point, tangent) in enumerate(zip(points, tangents)):
+		if index:
+			normal = tangents[index - 1].rotation_difference(tangent) @ normal
+			normal = (normal - tangent * normal.dot(tangent)).normalized()
+		binormal = tangent.cross(normal).normalized()
+		ring = [bm.verts.new(point + (normal * math.cos(i * math.pi / 3) +
+			binormal * math.sin(i * math.pi / 3)) * (diameter / 2)) for i in range(6)]
+		rings.append(ring)
+		if index:
+			previous = rings[index - 1]
+			for i in range(6):
+				next_i = (i + 1) % 6
+				bm.faces.new((previous[i], previous[next_i], ring[next_i], ring[i]))
+	bm.faces.new(tuple(reversed(rings[0])))
+	bm.faces.new(tuple(rings[-1]))
+
+
 def _get_bonsai_tool():
 	"""Use Bonsai only after it has been initialized by Blender.
 
@@ -438,6 +473,10 @@ def _draw_geometry_options(operator, layout, vertical_gap=False, per_layer=False
 		points.prop(operator, 'pointMarkers', text='3D point markers')
 		if operator.pointMarkers:
 			points.prop(operator, 'pointMarkerDiameter', text='Diameter')
+		lines = box.row(align=True)
+		lines.prop(operator, 'lineTubes', text='3D lines')
+		if operator.lineTubes:
+			lines.prop(operator, 'lineDiameter', text='Diameter')
 	if vertical_gap:
 		gap = box.row(align=True)
 		gap.prop(operator, 'useVerticalGap', text='Vertical gap')
@@ -894,6 +933,10 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 		description='Represent each point as a solid sphere; point extrusion is ignored')
 	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
 		description='Diameter of the sphere centered on each source point')
+	lineTubes: BoolProperty(name='3D lines', default=True, options={'SKIP_SAVE'},
+		description='Show lines as six-sided tubes; line extrusion takes precedence')
+	lineDiameter: FloatProperty(name='Line diameter', unit='LENGTH', default=0.1, min=0.000001,
+		description='Diameter of the tube centered on each source line')
 
 	# Elevation object
 	objElevLst: EnumProperty(
@@ -1100,7 +1143,8 @@ class IMPORTGIS_OT_shapefile_props_dialog(Operator):
 			result = bpy.ops.importgis.shapefile('INVOKE_DEFAULT', filepath=self.filepath, shpCRS=shpCRS,
 				targetCRS=target, placementMode=self.placementMode, elevSource=self.vertsElevSource,
 				manualElevation=self.manualElevation,
-				pointMarkers=self.pointMarkers, pointMarkerDiameter=self.pointMarkerDiameter, manualExtrusion=self.manualExtrusion if self.useFieldExtrude and self.fieldExtrudeName == '__MANUAL__' else 0,
+				pointMarkers=self.pointMarkers, pointMarkerDiameter=self.pointMarkerDiameter,
+				lineTubes=self.lineTubes, lineDiameter=self.lineDiameter, manualExtrusion=self.manualExtrusion if self.useFieldExtrude and self.fieldExtrudeName == '__MANUAL__' else 0,
 				fieldElevName=elevField, objElevName=objElevName, fieldExtrudeName=extrudField, fieldObjName=nameField,
 				extrusionAxis=self.extrusionAxis, separateObjects=self.separateObjects,
 				ifcClass=ifcClass, ifcPredefinedType=ifcPredefinedType, ifcUserDefinedType=ifcUserDefinedType, psetName=self.psetName,
@@ -1134,6 +1178,8 @@ class IMPORTGIS_OT_shapefile(Operator):
 	manualElevation: FloatProperty(name='Base elevation', unit='LENGTH')
 	pointMarkers: BoolProperty(name='Convert points to 3D markers', default=False)
 	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001)
+	lineTubes: BoolProperty(name='3D lines', default=False)
+	lineDiameter: FloatProperty(name='Line diameter', unit='LENGTH', default=0.1, min=0.000001)
 	manualExtrusion: FloatProperty(name='Extrusion distance', unit='LENGTH', min=0, default=0)
 	verticalGap: FloatProperty(name='Vertical gap', unit='LENGTH', min=0, default=0)
 	featureStart: IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})
@@ -1568,17 +1614,15 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 				# LINES
 				if (partType == 'PolyLine' or partType == 'PolyLineZ'):
-					verts = [bm.verts.new(pt) for pt in geom]
-					edges = []
-					for edge_index in range(len(geom)-1):
-						edge = bm.edges.new( [verts[edge_index], verts[edge_index+1] ])
-						edges.append(edge)
-					#Extrusion
-					if offset > 0:
-						vect = (0, 0, offset) # along Z
-						result = bmesh.ops.extrude_edge_only(bm, edges=edges)
-						verts = [elem for elem in result['geom'] if isinstance(elem, bmesh.types.BMVert)]
-						bmesh.ops.translate(bm, verts=verts, vec=vect)
+					if self.lineTubes and offset <= 0:
+						_add_line_tube(bm, geom, self.lineDiameter)
+					else:
+						verts = [bm.verts.new(pt) for pt in geom]
+						edges = [bm.edges.new((verts[k], verts[k + 1])) for k in range(len(verts) - 1)]
+						if offset > 0:
+							result = bmesh.ops.extrude_edge_only(bm, edges=edges)
+							verts = [elem for elem in result['geom'] if isinstance(elem, bmesh.types.BMVert)]
+							bmesh.ops.translate(bm, verts=verts, vec=(0, 0, offset))
 
 				# NGONS
 				if (partType == 'Polygon' or partType == 'PolygonZ'):
@@ -1884,6 +1928,8 @@ def _effective_layer_options(operator, item, qgis_colors):
 	options = {
 		'pointMarkers': operator.pointMarkers,
 		'pointMarkerDiameter': operator.pointMarkerDiameter,
+		'lineTubes': operator.lineTubes,
+		'lineDiameter': operator.lineDiameter,
 		'manualExtrusion': operator.manualExtrusion if operator.useFieldExtrude and operator.fieldExtrudeName == '__MANUAL__' else 0,
 		'fieldExtrudeName': operator.fieldExtrudeName if operator.useFieldExtrude and operator.fieldExtrudeName != '__MANUAL__' else '',
 		'fieldObjName': operator.fieldObjName if operator.separateObjects and operator.useFieldName else '',
@@ -1991,6 +2037,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		description='Represent each point as a solid sphere; point extrusion is ignored')
 	pointMarkerDiameter: FloatProperty(name='Marker diameter', unit='LENGTH', default=1.0, min=0.000001,
 		description='Diameter of the sphere centered on each source point')
+	lineTubes: BoolProperty(name='3D lines', default=True, options={'SKIP_SAVE'},
+		description='Show lines as six-sided tubes; line extrusion takes precedence')
+	lineDiameter: FloatProperty(name='Line diameter', unit='LENGTH', default=0.1, min=0.000001,
+		description='Diameter of the tube centered on each source line')
 	useVerticalGap: BoolProperty(name='Vertical gap per feature', default=True,
 		description='Stack successive features at increasing elevations')
 	verticalGap: FloatProperty(name='Gap', unit='LENGTH', min=0, default=0,
