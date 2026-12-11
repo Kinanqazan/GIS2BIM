@@ -12,6 +12,10 @@ from .curve_geometry import linearize_curves
 SEPARATOR = '|layer='
 
 
+class NoGeometryError(ValueError):
+    """A registered GeoPackage feature layer contains no usable geometries."""
+
+
 def split_layer(path):
     return os.fspath(path).split(SEPARATOR, 1)
 
@@ -170,8 +174,30 @@ def _groups(db, layer, fields):
     return groups
 
 
-def layer_color(reference):
-    """Return a saved, uniform QGIS symbol color as RGBA in the range 0–1."""
+def _symbol_color(symbol, root, layer):
+    """Read one supported QGIS symbol color as RGBA in the range 0–1."""
+    layers = [item for item in symbol.findall('./layer') if item.get('enabled', '1') != '0']
+    if len(layers) != 1 or layers[0].get('class') not in ('SimpleFill', 'SimpleLine', 'SimpleMarker'):
+        raise ValueError('Only simple fill, line and marker symbols are supported')
+    defined = layers[0].find('./data_defined_properties/Option/Option[@name="properties"]')
+    if defined is not None and len(defined):
+        raise ValueError('Data-defined symbol colors are not supported')
+    key = 'line_color' if layers[0].get('class') == 'SimpleLine' else 'color'
+    option = layers[0].find('./Option/Option[@name="%s"]' % key)
+    if option is None:
+        option = layers[0].find('./prop[@k="%s"]' % key)
+    raw = option.get('value', option.get('v', '')) if option is not None else ''
+    values = [int(value) for value in raw.split(',')[:4]]
+    if len(values) != 4 or any(value < 0 or value > 255 for value in values):
+        raise ValueError('Invalid QGIS symbol color')
+    alpha = float(symbol.get('alpha', '1')) * float(root.findtext('./layerOpacity', '1'))
+    if not 0 <= alpha <= 1:
+        raise ValueError('Invalid QGIS symbol opacity')
+    return tuple(value / 255 for value in values[:3]) + (values[3] / 255 * alpha,)
+
+
+def layer_style(reference):
+    """Return supported saved QGIS colors, keyed by their categorized value."""
     parts = split_layer(reference)
     if len(parts) != 2:
         raise ValueError('Choose a GeoPackage layer')
@@ -185,32 +211,64 @@ def layer_color(reference):
     try:
         root = ET.fromstring(rows[0][0])
         renderer = root.find('./renderer-v2')
-        if renderer is None or renderer.get('type') != 'singleSymbol':
-            raise ValueError('Only single-symbol QGIS styles are supported')
-        symbols = renderer.findall('./symbols/symbol')
-        if len(symbols) != 1:
-            raise ValueError('Expected one QGIS symbol')
-        symbol = symbols[0]
-        layers = [item for item in symbol.findall('./layer') if item.get('enabled', '1') != '0']
-        if len(layers) != 1 or layers[0].get('class') not in ('SimpleFill', 'SimpleLine', 'SimpleMarker'):
-            raise ValueError('Only simple fill, line and marker symbols are supported')
-        defined = layers[0].find('./data_defined_properties/Option/Option[@name="properties"]')
-        if defined is not None and len(defined):
-            raise ValueError('Data-defined symbol colors are not supported')
-        key = 'line_color' if layers[0].get('class') == 'SimpleLine' else 'color'
-        option = layers[0].find('./Option/Option[@name="%s"]' % key)
-        if option is None:
-            option = layers[0].find('./prop[@k="%s"]' % key)
-        raw = option.get('value', option.get('v', '')) if option is not None else ''
-        values = [int(value) for value in raw.split(',')[:4]]
-        if len(values) != 4 or any(value < 0 or value > 255 for value in values):
-            raise ValueError('Invalid QGIS symbol color')
-        alpha = float(symbol.get('alpha', '1')) * float(root.findtext('./layerOpacity', '1'))
-        if not 0 <= alpha <= 1:
-            raise ValueError('Invalid QGIS symbol opacity')
-        return tuple(value / 255 for value in values[:3]) + (values[3] / 255 * alpha,)
+        if renderer is None:
+            raise ValueError('QGIS style has no supported renderer')
+        symbols = {symbol.get('name'): symbol for symbol in renderer.findall('./symbols/symbol')}
+        if renderer.get('type') == 'singleSymbol':
+            if len(symbols) != 1:
+                raise ValueError('Expected one QGIS symbol')
+            return {'field': None, 'colors': {None: _symbol_color(next(iter(symbols.values())), root, layer)}}
+        if renderer.get('type') == 'categorizedSymbol':
+            field = renderer.get('attr')
+            categories = renderer.findall('./categories/category')
+            if not field or not categories:
+                raise ValueError('Invalid categorized QGIS style (expected a field and categories); single-symbol styles are also supported')
+            colors = {}
+            for category in categories:
+                if category.get('render', 'true').lower() == 'false':
+                    continue
+                symbol = symbols.get(category.get('symbol'))
+                value = category.get('value')
+                if symbol is None or value is None:
+                    raise ValueError('QGIS categorized style refers to a missing symbol or value')
+                colors[str(value)] = _symbol_color(symbol, root, layer)
+            if not colors:
+                raise ValueError('QGIS categorized style has no enabled categories')
+            return {'field': field, 'colors': colors}
+        raise ValueError('Only single-symbol and categorized QGIS styles are supported')
     except (ET.ParseError, TypeError, ValueError) as exc:
-        raise ValueError('Cannot use QGIS color for %s: %s' % (layer, exc)) from exc
+        raise ValueError('Cannot use QGIS colors for %s: %s' % (layer, exc)) from exc
+
+
+def layer_color(reference):
+    """Return the saved uniform QGIS symbol color for backward compatibility."""
+    style = layer_style(reference)
+    if style['field'] is not None:
+        raise ValueError('QGIS style uses categorized colors; use layer_style()')
+    return style['colors'][None]
+
+
+def layer_categories(reference):
+    """Read categorized legend labels independently of symbol color support."""
+    path, layer = split_layer(reference)
+    with closing(connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='layer_styles'").fetchone():
+            return None
+        row = db.execute('SELECT styleQML FROM layer_styles WHERE f_table_name=? ORDER BY useAsDefault DESC, id DESC', (layer,)).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        renderer = ET.fromstring(row[0]).find('./renderer-v2')
+        if renderer is None or renderer.get('type') != 'categorizedSymbol':
+            return None
+        field = renderer.get('attr')
+        categories = renderer.findall('./categories/category')
+        if not field or not categories:
+            return None
+        return field, {category.get('value'): category.get('label') or category.get('value')
+                       for category in categories if category.get('value') is not None}
+    except ET.ParseError:
+        return None
 
 
 class GeoPackageReader(GeoJSONReader):
@@ -251,7 +309,7 @@ class GeoPackageReader(GeoJSONReader):
                     self.bbox = [min(self.bbox[0], x), min(self.bbox[1], y), max(self.bbox[2], x), max(self.bbox[3], y)]
         self.numRecords = len(self.records)
         if not self.records:
-            raise ValueError('GeoPackage layer has no geometry: ' + layer)
+            raise NoGeometryError('GeoPackage layer has no geometry: ' + layer)
 
 
 @lru_cache(maxsize=2)

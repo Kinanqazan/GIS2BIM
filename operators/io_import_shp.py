@@ -13,14 +13,17 @@ from bpy.types import Operator
 import bmesh
 import math
 from mathutils import Vector
-from mathutils.geometry import tessellate_polygon
+from mathutils.geometry import tessellate_polygon, delaunay_2d_cdt
 
 import logging
 log = logging.getLogger(__name__)
 
 from ..core.lib.shapefile import Reader as shpReader
 
-from ..core.geopackage import geopackage_reader, is_geopackage, layer_bounds as geopackage_layer_bounds, layer_color as geopackage_layer_color, layer_metadata as geopackage_layer_metadata, layers as geopackage_layers, split_layer
+from ..core.geopackage import (NoGeometryError, geopackage_reader, is_geopackage,
+	layer_bounds as geopackage_layer_bounds, layer_color as geopackage_layer_color,
+	layer_style as geopackage_layer_style, layer_categories as geopackage_layer_categories,
+	layer_metadata as geopackage_layer_metadata, layers as geopackage_layers, split_layer)
 from ..core.geojson import GeoJSONReader, geojson_reader, is_geojson
 from ..core.shapefile_encoding import shapefile_encoding
 from ..geoscene import GeoScene, georefManagerLayout
@@ -34,6 +37,53 @@ from ..core.ifc_georeference import (GeoreferenceError, create_map_conversion, e
 from ..core.utils import perf_clock
 
 from .utils import adjust3Dview, getBBOX, DropToGround
+
+
+def _triangulate_polygon_rings(rings):
+	"""Triangulate a polygon with holes and check that its area is preserved."""
+	def area(ring):
+		return abs(sum(a.x * b.y - b.x * a.y for a, b in zip(ring, ring[1:] + ring[:1]))) / 2
+
+	def valid(points, triangles):
+		expected = area(rings[0]) - sum(area(ring) for ring in rings[1:])
+		actual = sum(area([points[index] for index in triangle]) for triangle in triangles)
+		return bool(triangles) and expected > 0 and abs(actual - expected) <= max(1e-12, expected * 1e-5)
+
+	points = [point for ring in rings for point in ring]
+	triangles = tessellate_polygon(rings)
+	if valid(points, triangles):
+		return points, triangles
+
+	# Blender's regular tessellator can miss large parts of complex polygons.
+	# Constrain every boundary edge, then select triangles inside the exterior
+	# and outside all interior rings.
+	edges = []
+	start = 0
+	for ring in rings:
+		edges.extend((start + index, start + (index + 1) % len(ring)) for index in range(len(ring)))
+		start += len(ring)
+	vertices, _, faces, origins, _, _ = delaunay_2d_cdt(
+		[Vector((point.x, point.y)) for point in points], edges, [], 0, 1e-6)
+	if any(not origin or any(abs(points[index].z - points[origin[0]].z) > 1e-6 for index in origin)
+			for origin in origins):
+		raise ValueError('Cannot preserve polygon elevations during triangulation')
+	result_points = [Vector((vertex.x, vertex.y, points[origin[0]].z)) for vertex, origin in zip(vertices, origins)]
+
+	def inside(point, ring):
+		hit = False
+		for a, b in zip(ring, ring[1:] + ring[:1]):
+			if (a.y > point.y) != (b.y > point.y) and point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x:
+				hit = not hit
+		return hit
+
+	triangles = []
+	for face in faces:
+		center = sum((result_points[index] for index in face), Vector()) / len(face)
+		if inside(center, rings[0]) and not any(inside(center, ring) for ring in rings[1:]):
+			triangles.append(face)
+	if not valid(result_points, triangles):
+		raise ValueError('Cannot preserve polygon holes: invalid or overlapping rings')
+	return result_points, triangles
 
 def _add_line_tube(bm, coordinates, diameter):
 	"""Build a capped six-sided tube, sharing rings between segments."""
@@ -82,8 +132,8 @@ def _get_bonsai_tool():
 
 _ifc_class_items_cache = {}
 _ifc_class_fallback = [
-	(name, name, '', 0 if name == 'IfcBuildingElementProxy' else zlib.crc32(name.encode()) & 0x7fffffff)
-	for name in ('IfcBuildingElementProxy', 'IfcBeam', 'IfcBuilding', 'IfcBuildingStorey',
+	(name, name, '', 0 if name == 'IfcGeographicElement' else zlib.crc32(name.encode()) & 0x7fffffff)
+	for name in ('IfcGeographicElement', 'IfcBuildingElementProxy', 'IfcBeam', 'IfcBuilding', 'IfcBuildingStorey',
 		'IfcColumn', 'IfcSite', 'IfcSlab', 'IfcSpace', 'IfcWall')]
 
 
@@ -106,10 +156,10 @@ def _ifc_class_items(self, context):
 		except (ImportError, RuntimeError, AttributeError, ValueError):
 			# IFC creation needs Bonsai; keep a useful selection when it is unavailable.
 			return _ifc_class_fallback
-		names = sorted(names, key=lambda name: (name != 'IfcBuildingElementProxy', name))
+		names = sorted(names, key=lambda name: (name != 'IfcGeographicElement', name))
 		# Blender stores enum values as integers; stable values survive schema changes.
 		_ifc_class_items_cache[schema_name] = [
-			(name, name, '', 0 if name == 'IfcBuildingElementProxy' else zlib.crc32(name.encode()) & 0x7fffffff)
+			(name, name, '', 0 if name == 'IfcGeographicElement' else zlib.crc32(name.encode()) & 0x7fffffff)
 			for name in names]
 	return _ifc_class_items_cache[schema_name]
 
@@ -339,8 +389,56 @@ _batch_files = []
 def _selected_layer_files(files, settings):
 	if not settings:
 		return list(files)
-	enabled = {item.filepath for item in settings if item.enabled}
-	return [path for path in files if path in enabled]
+	available = set(files)
+	return [item.filepath for item in sorted(settings, key=lambda item: getattr(item, 'stackOrder', 0))
+		if item.enabled and item.filepath in available]
+
+
+def _group_geopackage_objects(model, tool, reference, objects):
+	"""Create a fresh IFC group for this import and its QGIS legend categories."""
+	import ifcopenshell.api.group
+
+	entities = [(obj, tool.Ifc.get_entity(obj)) for obj in objects]
+	entities = [(obj, entity) for obj, entity in entities if entity is not None]
+	if not entities:
+		return
+	layer_name = split_layer(reference)[1]
+	layer_group = ifcopenshell.api.group.add_group(model, name=layer_name)
+	categories = geopackage_layer_categories(reference)
+	by_category = {}
+	ungrouped = []
+	for obj, entity in entities:
+		if categories and categories[0] in obj:
+			value = str(obj[categories[0]])
+			if value in categories[1]:
+				by_category.setdefault(value, []).append(entity)
+				continue
+		ungrouped.append(entity)
+	children = []
+	for value, products in by_category.items():
+		category_group = ifcopenshell.api.group.add_group(model, name=categories[1][value])
+		ifcopenshell.api.group.assign_group(model, products=products, group=category_group)
+		children.append(category_group)
+	if children or ungrouped:
+		ifcopenshell.api.group.assign_group(model, products=children + ungrouped, group=layer_group)
+
+
+def _geopackage_category_collection(layer, categories, category_collections, properties):
+	"""Mirror populated QGIS legend categories in the Blender Outliner."""
+	if not categories or categories[0] not in properties:
+		return layer
+	value = properties[categories[0]]
+	if value is None or str(value) not in categories[1]:
+		return layer
+	key = str(value)
+	if key not in category_collections:
+		collection = bpy.data.collections.new(categories[1][key])
+		collection['QGIS category'] = categories[1][key]
+		collection['QGIS field'] = categories[0]
+		collection['QGIS value'] = key
+		layer.children.link(collection)
+		category_collections[key] = collection
+	return category_collections[key]
 
 
 def _vector_reader(path):
@@ -481,6 +579,7 @@ def _draw_geometry_options(operator, layout, vertical_gap=False, per_layer=False
 		gap = box.row(align=True)
 		gap.prop(operator, 'useVerticalGap', text='Vertical gap')
 		if operator.useVerticalGap:
+			gap.prop(operator, 'gapMode', text='')
 			gap.prop(operator, 'verticalGap', text='Gap')
 
 
@@ -1183,6 +1282,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 	manualExtrusion: FloatProperty(name='Extrusion distance', unit='LENGTH', min=0, default=0)
 	verticalGap: FloatProperty(name='Vertical gap', unit='LENGTH', min=0, default=0)
 	featureStart: IntProperty(default=0, min=0, options={'HIDDEN', 'SKIP_SAVE'})
+	layerElevation: FloatProperty(default=0, options={'HIDDEN', 'SKIP_SAVE'})
 	objElevName: StringProperty(name = "Elevation object name", description = "")
 
 	fieldElevName: StringProperty(name = "Elevation field", description = "Field name")
@@ -1264,6 +1364,12 @@ class IMPORTGIS_OT_shapefile(Operator):
 		log.info('Reading vector layer %s', self.filepath)
 		try:
 			shp = _vector_reader(self.filepath)
+		except NoGeometryError as e:
+			log.info('%s; skipping layer', e)
+			if w:
+				w.cursor_set('DEFAULT')
+			self.report({'WARNING'}, str(e) + '; ignored')
+			return {'FINISHED'}
 		except Exception as e:
 			log.error('Unable to read vector layer', exc_info=True)
 			self.report({'ERROR'}, str(e))
@@ -1290,13 +1396,19 @@ class IMPORTGIS_OT_shapefile(Operator):
 		if self.useRandomColor and (not self.separateObjects or not self.fieldColorName):
 			self.report({'ERROR'}, "Random color requires separate objects and a color field")
 			return {'CANCELLED'}
-		qgis_color = None
+		qgis_style = None
+		qgis_color_field_idx = None
 		if self.useQGISColor:
 			if not self.separateObjects or not is_geopackage(self.filepath) or self.useRandomColor:
 				self.report({'ERROR'}, 'QGIS colors require separate objects and a GeoPackage layer')
 				return {'CANCELLED'}
 			try:
-				qgis_color = geopackage_layer_color(self.filepath)
+				qgis_style = geopackage_layer_style(self.filepath)
+				if qgis_style['field'] is not None:
+					try:
+						qgis_color_field_idx = fieldsNames.index(qgis_style['field'])
+					except ValueError as exc:
+						raise ValueError('QGIS categorized color field not found: ' + qgis_style['field']) from exc
 			except (ValueError, OSError) as exc:
 				self.report({'ERROR'}, str(exc))
 				return {'CANCELLED'}
@@ -1435,6 +1547,8 @@ class IMPORTGIS_OT_shapefile(Operator):
 		if self.separateObjects:
 			layer = bpy.data.collections.new(shpName)
 			context.scene.collection.children.link(layer)
+			categories = geopackage_layer_categories(self.filepath) if is_geopackage(self.filepath) else None
+			category_collections = {}
 
 		#Main iteration over features
 		for i, feat in enumerate(shpIter):
@@ -1524,18 +1638,12 @@ class IMPORTGIS_OT_shapefile(Operator):
 								z = shape.z[start+k]
 							else:
 								z = 0
-							ring.append(Vector((pt[0]-dx, pt[1]-dy, z + (self.featureStart+i)*self.verticalGap)))
+							ring.append(Vector((pt[0]-dx, pt[1]-dy, z + self.layerElevation + (self.featureStart+i)*self.verticalGap)))
 						rings.append(ring)
-					triangles = tessellate_polygon(rings)
-					if not triangles:
-						raise ValueError('Unable to build polygon with interior rings')
-					def ring_area(ring):
-						return abs(sum(a.x*b.y - b.x*a.y for a, b in zip(ring, ring[1:] + ring[:1]))) / 2
-					expected_area = ring_area(rings[0]) - sum(ring_area(ring) for ring in rings[1:])
-					points = [point for ring in rings for point in ring]
-					triangle_area = sum(ring_area([points[index] for index in triangle]) for triangle in triangles)
-					if expected_area <= 0 or abs(triangle_area - expected_area) > max(1e-12, expected_area * 1e-5):
-						raise ValueError('Cannot preserve polygon holes: invalid or overlapping rings')
+					try:
+						points, triangles = _triangulate_polygon_rings(rings)
+					except ValueError as exc:
+						raise ValueError('%s, feature %s: %s' % (shpName, i + 1, exc)) from exc
 					verts = [bm.verts.new(point) for point in points]
 					faces = []
 					for triangle in triangles:
@@ -1591,7 +1699,7 @@ class IMPORTGIS_OT_shapefile(Operator):
 					else:
 						z = 0
 
-					geom.append((pt[0], pt[1], z + (self.featureStart + i) * self.verticalGap))
+					geom.append((pt[0], pt[1], z + self.layerElevation + (self.featureStart + i) * self.verticalGap))
 
 				#Shift coords
 				geom = [(pt[0]-dx, pt[1]-dy, pt[2]) for pt in geom]
@@ -1686,7 +1794,8 @@ class IMPORTGIS_OT_shapefile(Operator):
 
 				#Place obj
 				obj = bpy.data.objects.new(name, mesh)
-				layer.objects.link(obj)
+				shapefile_props = dict(zip(fieldsNames, record))
+				_geopackage_category_collection(layer, categories, category_collections, shapefile_props).objects.link(obj)
 				context.view_layer.objects.active = obj
 				obj.select_set(True)
 				obj.location = (ox, oy, oz)
@@ -1697,7 +1806,6 @@ class IMPORTGIS_OT_shapefile(Operator):
 				##bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY')
 
 				#write attributes data and build properties dict for IFC Psets
-				shapefile_props = dict(zip(fieldsNames, record))
 				for field, value in _prepare_pset_properties(shapefile_props).items():
 					if value is not None:
 						# Blender object properties have a narrower integer range than IFC.
@@ -1712,12 +1820,25 @@ class IMPORTGIS_OT_shapefile(Operator):
 						break
 
 				# Reuse a single material and IFC style for each distinct field value.
-				if qgis_color is not None or (self.useRandomColor and colorFieldIdx is not None):
+				if qgis_style is not None or (self.useRandomColor and colorFieldIdx is not None):
 					try:
-						if qgis_color is not None:
-							field_value = shpName
-							field_name = 'QGIS layer'
-							color = qgis_color
+						if qgis_style is not None:
+							if qgis_color_field_idx is None:
+								field_value = shpName
+								field_name = 'QGIS layer'
+								color = qgis_style['colors'][None]
+							else:
+								field_value = record[qgis_color_field_idx]
+								if isinstance(field_value, bytes):
+									field_value = field_value.decode('utf-8', errors='replace').strip()
+								elif field_value is None:
+									field_value = ''
+								else:
+									field_value = str(field_value)
+								field_name = qgis_style['field']
+								color = qgis_style['colors'].get(field_value)
+								if color is None:
+									raise ValueError('No QGIS category color for %s=%r' % (field_name, field_value))
 						else:
 							field_value = record[colorFieldIdx]
 							if isinstance(field_value, bytes):
@@ -1901,6 +2022,7 @@ def _layer_name_fields(item, context):
 class IMPORTGIS_PG_layer_settings(bpy.types.PropertyGroup):
 	filepath: StringProperty(options={'HIDDEN'})
 	enabled: BoolProperty(name='Import', default=True)
+	stackOrder: IntProperty(name='Order', description='Smaller numbers are placed higher in the layer stack', min=1, default=1)
 	showOverrides: BoolProperty(name='Layer overrides', default=False, options={'SKIP_SAVE'})
 	overrideIfc: BoolProperty(name='IFC class', default=False)
 	overrideName: BoolProperty(name='Object name', default=False)
@@ -1920,7 +2042,7 @@ class IMPORTGIS_PG_layer_settings(bpy.types.PropertyGroup):
 	pointMarkers: BoolProperty(name='3D point markers', default=False)
 	pointMarkerDiameter: FloatProperty(name='Diameter', unit='LENGTH', default=1.0, min=0.000001)
 	colorMode: EnumProperty(name='Colors', items=(('NONE', 'None', ''),
-		('RANDOM', 'Random by attribute', ''), ('QGIS', 'QGIS layer color', '')))
+		('RANDOM', 'Random by attribute', ''), ('QGIS', 'QGIS style colors', '')))
 	colorField: EnumProperty(name='Color field', items=_layer_color_fields)
 
 
@@ -2041,10 +2163,13 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		description='Show lines as six-sided tubes; line extrusion takes precedence')
 	lineDiameter: FloatProperty(name='Line diameter', unit='LENGTH', default=0.1, min=0.000001,
 		description='Diameter of the tube centered on each source line')
-	useVerticalGap: BoolProperty(name='Vertical gap per feature', default=True,
-		description='Stack successive features at increasing elevations')
+	useVerticalGap: BoolProperty(name='Vertical gap', default=True,
+		description='Offset layers or features vertically')
+	gapMode: EnumProperty(name='Gap applies to', items=(
+		('LAYER', 'Layers', 'Place each layer at a different elevation'),
+		('FEATURE', 'Features', 'Place each feature at a different elevation')), default='LAYER', options={'SKIP_SAVE'})
 	verticalGap: FloatProperty(name='Gap', unit='LENGTH', min=0, default=0,
-		description='Raise each successive feature by this additional amount; changes exported geometry elevations')
+		description='Vertical distance between layers or features; changes exported geometry elevations')
 
 	objElevLst: EnumProperty(
 		name="Elev. object",
@@ -2064,7 +2189,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 	fieldColorName: EnumProperty(name="Color field", description="Field shared by all selected files", items=listFields)
 	colorSource: EnumProperty(name='Color source', items=(
 		('RANDOM', 'Random by attribute', 'Assign colors according to attribute values'),
-		('QGIS', 'QGIS layer color', 'Use each layer’s saved QGIS symbol color'),
+		('QGIS', 'QGIS style colors', 'Use saved QGIS symbol or category colors'),
 	), default='RANDOM')
 
 	separateObjects: BoolProperty(
@@ -2136,9 +2261,13 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 				icon='TRIA_DOWN' if self.perLayerSettings else 'TRIA_RIGHT', emboss=False)
 			header.label(text='%d / %d selected' % (
 				sum(1 for item in self.layerSettings if item.enabled), len(self.layerSettings)))
-			for item in self.layerSettings if self.perLayerSettings else ():
+			if self.perLayerSettings and self.useVerticalGap and self.gapMode == 'LAYER':
+				layers.label(text='Stack order: 1 is highest', icon='SORTSIZE')
+			for item in sorted(self.layerSettings, key=lambda item: item.stackOrder) if self.perLayerSettings else ():
 				row = layers.row(align=True)
 				row.prop(item, 'enabled', text='')
+				if self.useVerticalGap and self.gapMode == 'LAYER':
+					row.prop(item, 'stackOrder', text='')
 				if self.perLayerSettings:
 					row.prop(item, 'showOverrides', text=split_layer(item.filepath)[1],
 						icon='TRIA_DOWN' if item.showOverrides else 'TRIA_RIGHT', emboss=False)
@@ -2211,9 +2340,11 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 			self.layerSettings.clear()
 			self.perLayerSettings = False
 			try:
-				for path in _batch_files:
+				for index, path in enumerate(_batch_files, 1):
 					item = self.layerSettings.add()
 					item.filepath = path
+					# The first alphabetical layer belongs at the bottom of the stack.
+					item.stackOrder = len(_batch_files) - index + 1
 					item.ifcClass = self.ifcClass
 					item.pointMarkers = self.pointMarkers
 					item.pointMarkerDiameter = self.pointMarkerDiameter
@@ -2230,9 +2361,27 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		per_layer = bool(self.layerSettings)
 		layer_configs = {item.filepath: item for item in self.layerSettings if item.enabled}
 		selected_files = _selected_layer_files(_batch_files, self.layerSettings)
+		if (not per_layer and self.gapMode == 'LAYER' and selected_files
+				and all(is_geopackage(path) for path in selected_files)):
+			selected_files.reverse()
 		if not selected_files:
 			self.report({'ERROR'}, 'Select at least one layer to import')
 			return {'CANCELLED'}
+		ignored_layers = []
+		importable_files = []
+		for path in selected_files:
+			if is_geopackage(path):
+				try:
+					_vector_reader(path)
+				except NoGeometryError:
+					ignored_layers.append(split_layer(path)[-1])
+					continue
+			importable_files.append(path)
+		selected_files = importable_files
+		if not selected_files:
+			_batch_files = []
+			self.report({'WARNING'}, 'No geometry found; ignored GeoPackage layer(s): %s' % ', '.join(ignored_layers))
+			return {'FINISHED'}
 		qgis_colors = (self.separateObjects and self.useRandomColor and self.colorSource == 'QGIS'
 			and all(is_geopackage(path) for path in selected_files))
 		layer_options_by_path = {}
@@ -2272,7 +2421,7 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 				if options['useQGISColor']:
 					if not self.separateObjects:
 						raise ValueError('QGIS colors require separate objects')
-					geopackage_layer_color(path)
+					geopackage_layer_style(path)
 		except (ValueError, OSError) as exc:
 			self.report({'ERROR'}, str(exc))
 			return {'CANCELLED'}
@@ -2311,10 +2460,13 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		imported = 0
 		feature_start = 0
 		vertical_gap = self.verticalGap if self.useVerticalGap else 0
-		for filepath in selected_files:
+		for layer_index, filepath in enumerate(selected_files):
 			try:
 				layer_options = layer_options_by_path[filepath]
-				if vertical_gap:
+				tool = _get_bonsai_tool() if self.assignIFC and is_geopackage(filepath) else None
+				model = tool.Ifc.get() if tool is not None else None
+				previous_objects = set(bpy.data.objects) if model is not None else set()
+				if vertical_gap and self.gapMode == 'FEATURE':
 					with _vector_reader(filepath) as reader:
 						feature_count = reader.numRecords
 				result = bpy.ops.importgis.shapefile(
@@ -2324,7 +2476,8 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					placementMode=self.placementMode,
 					elevSource=self.vertsElevSource,
 					manualElevation=self.manualElevation,
-					verticalGap=vertical_gap,
+					verticalGap=vertical_gap if self.gapMode == 'FEATURE' else 0,
+					layerElevation=(len(selected_files) - layer_index - 1) * vertical_gap if self.gapMode == 'LAYER' else 0,
 					featureStart=feature_start,
 					fieldElevName=self.fieldElevName if self.vertsElevSource == 'FIELD' else '',
 					objElevName=objElevName,
@@ -2333,8 +2486,10 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 					includeGeoPackageFid=self.includeGeoPackageFid if is_geopackage(filepath) else False,
 					**layer_options)
 				if 'FINISHED' in result:
+					if model is not None:
+						_group_geopackage_objects(model, tool, filepath, set(bpy.data.objects) - previous_objects)
 					imported += 1
-					if vertical_gap:
+					if vertical_gap and self.gapMode == 'FEATURE':
 						feature_start += feature_count
 				else:
 					errors.append(os.path.basename(filepath))
@@ -2347,8 +2502,13 @@ class IMPORTGIS_OT_shapefile_batch_props_dialog(Operator):
 		_batch_files = []
 
 		if errors:
-			self.report({'ERROR'}, "Imported %i file(s); stopped on %s. Check logs and undo if IFC changed" % (imported, ', '.join(errors)))
+			message = "Imported %i file(s); stopped on %s. Check logs and undo if IFC changed" % (imported, ', '.join(errors))
+			if ignored_layers:
+				message += '; ignored no-geometry layer(s): ' + ', '.join(ignored_layers)
+			self.report({'ERROR'}, message)
 			return {'CANCELLED'}
+		elif ignored_layers:
+			self.report({'WARNING'}, 'Successfully imported %i layer(s); ignored layer(s) with no geometry: %s' % (imported, ', '.join(ignored_layers)))
 		else:
 			self.report({'INFO'}, "Successfully imported %i layer(s)" % imported)
 

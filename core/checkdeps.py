@@ -15,6 +15,8 @@ else:
 #PyProj
 try:
 	import pyproj
+	from pyproj import CRS, network
+	from pyproj.transformer import TransformerGroup
 except:
 	HAS_PYPROJ = False
 	log.debug('PyProj unavailable')

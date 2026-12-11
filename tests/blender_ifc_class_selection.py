@@ -19,7 +19,7 @@ for rna in (bpy.ops.importgis.shapefile_props_dialog.get_rna_type(),
 bpy.types.Scene.gis2bim_test_layer = bpy.props.PointerProperty(type=module.IMPORTGIS_PG_layer_settings)
 try:
     layer = bpy.context.scene.gis2bim_test_layer
-    assert layer.ifcClass == 'IfcBuildingElementProxy'
+    assert layer.ifcClass == 'IfcGeographicElement'
     layer.ifcClass = 'IfcWall'
     assert layer.ifcClass == 'IfcWall'
 finally:

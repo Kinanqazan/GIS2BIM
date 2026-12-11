@@ -20,8 +20,12 @@ class CRSInspectionError(ValueError):
 def _load_pyproj():
 	try:
 		import pyproj
+		from pyproj import CRS, network
+		from pyproj.transformer import TransformerGroup
+		if not callable(CRS.from_user_input) or not callable(network.is_network_enabled) or not callable(TransformerGroup):
+			return None
 		return pyproj
-	except ImportError:
+	except (ImportError, AttributeError, OSError):
 		return None
 
 
@@ -149,7 +153,7 @@ def transform_coordinates(source, target, points=None):
 			request['points'] = points
 		try:
 			return main(request)
-		except (ValueError, RuntimeError) as exc:
+		except (ValueError, RuntimeError, ImportError, AttributeError, OSError) as exc:
 			raise CRSInspectionError(str(exc)) from exc
 	if os.name != 'nt':
 		raise CRSInspectionError('Coordinate transformation requires a QGIS installation')
